@@ -9,12 +9,12 @@ Ej: abrir_puerto.sh allow-http tcp:80 http-server
 EOF
 }
 [[ "${1:-}" == "-h" || "${1:-}" == "--help" || $# -lt 2 ]] && { usage; exit $(( $#<2?1:0 )); }
-REGLA="$1"; PUERTO="$2"; TAG="${3:-}"; RANGO="${4:-0.0.0.0/0}"; PROJECT="${PROJECT:-fca758}"; NETWORK="${NETWORK:-default}"
-if gcloud compute firewall-rules describe "$REGLA" --project="$PROJECT" >/dev/null 2>&1; then
+REGLA="$1"; PUERTO="$2"; TAG="${3:-}"; RANGO="${4:-0.0.0.0/0}"; NETWORK="${NETWORK:-default}"
+if gcloud compute firewall-rules describe "$REGLA" >/dev/null 2>&1; then
   echo "[abrir_puerto] La regla $REGLA ya existe."; exit 0
 fi
 echo "[abrir_puerto] Creando regla $REGLA ($PUERTO, origen $RANGO)..."
-CMD=(gcloud compute firewall-rules create "$REGLA" --project="$PROJECT" --network="$NETWORK" --direction=INGRESS --action=ALLOW --rules="$PUERTO" --source-ranges="$RANGO" --quiet)
+CMD=(gcloud compute firewall-rules create "$REGLA" --network="$NETWORK" --direction=INGRESS --action=ALLOW --rules="$PUERTO" --source-ranges="$RANGO" --quiet)
 [[ -n "$TAG" ]] && CMD+=(--target-tags="$TAG")
 "${CMD[@]}"
 echo "[abrir_puerto] Regla $REGLA creada."

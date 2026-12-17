@@ -6,11 +6,11 @@ Instala Docker y docker-compose en una VM Ubuntu/Debian existente (vía gcloud s
 EOF
 }
 [[ "${1:-}" == "-h" || "${1:-}" == "--help" || $# -lt 1 ]] && { usage; exit $(( $#<1?1:0 )); }
-NOMBRE="$1"; ZONA="${2:-}"; USUARIO="${3:-ubuntu}"; PROJECT="${PROJECT:-fca758}"
-[[ -z "$ZONA" ]] && ZONA="$(gcloud compute instances list --project="$PROJECT" --filter="name=($NOMBRE)" --format="value(zone.basename())" | head -n1 | tr -d '\r')"
+NOMBRE="$1"; ZONA="${2:-}"; USUARIO="${3:-ubuntu}";
+[[ -z "$ZONA" ]] && ZONA="$(gcloud compute instances list --filter="name=($NOMBRE)" --format="value(zone.basename())" | head -n1 | tr -d '\r')"
 [[ -z "$ZONA" ]] && { echo "[instalar_docker] VM '$NOMBRE' no encontrada." >&2; exit 2; }
 echo "[instalar_docker] Instalando Docker en $NOMBRE ($ZONA, $USUARIO)..."
-gcloud compute ssh "$USUARIO@$NOMBRE" --zone="$ZONA" --project="$PROJECT" --command '
+gcloud compute ssh "$USUARIO@$NOMBRE" --zone="$ZONA" --command '
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 sudo apt-get update

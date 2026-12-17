@@ -9,11 +9,8 @@ Monta un RAID 5 (mdadm) en una VM de GCP usando 3 discos ya creados.
 - Los discos deben existir (mismo proyecto). Si no están acoplados a la VM, se acoplan.
 - Crea /dev/md0 (ext4), monta en <punto_montaje> y lo deja persistente (mdadm.conf + fstab).
 
-Variables opcionales:
-  PROJECT   Proyecto GCP (por defecto: fca758)
-
 Ejemplo:
-  montar_raid5.sh servidor-fca758 /mnt/raid5 vol-a vol-b vol-c us-east1-b
+  montar_raid5.sh servidor /mnt/raid5 vol-a vol-b vol-c europe-southwest1-b
 EOF
 }
 
@@ -28,29 +25,28 @@ DISCO1="$3"
 DISCO2="$4"
 DISCO3="$5"
 ZONA="${6:-}"
-PROJECT="${PROJECT:-fca758}"
 DISCOS=("$DISCO1" "$DISCO2" "$DISCO3")
 
 if [[ -z "$ZONA" ]]; then
-  ZONA="$(gcloud compute instances list --project="$PROJECT" --filter="name=($VM)" --format="value(zone.basename())" | head -n1 | tr -d '\r')"
+  ZONA="$(gcloud compute instances list --filter="name=($VM)" --format="value(zone.basename())" | head -n1 | tr -d '\r')"
 fi
 if [[ -z "$ZONA" ]]; then
-  echo "[montar_raid5] No se encontró la VM '$VM' en el proyecto $PROJECT." >&2
+  echo "[montar_raid5] No se encontró la VM '$VM'." >&2
   exit 2
 fi
 
-echo "[montar_raid5] VM=$VM zona=$ZONA proyecto=$PROJECT RAID=5 punto=$PUNTO"
+echo "[montar_raid5] VM=$VM zona=$ZONA RAID=5 punto=$PUNTO"
 echo "[montar_raid5] Discos: ${DISCOS[*]}"
 
 for D in "${DISCOS[@]}"; do
-  if ! gcloud compute disks describe "$D" --project="$PROJECT" --zone="$ZONA" >/dev/null 2>&1; then
-    echo "[montar_raid5] El disco '$D' no existe en $PROJECT/$ZONA." >&2
+  if ! gcloud compute disks describe "$D" --zone="$ZONA" >/dev/null 2>&1; then
+    echo "[montar_raid5] El disco '$D' no existe en la zona $ZONA." >&2
     exit 2
   fi
-  USERS="$(gcloud compute disks describe "$D" --project="$PROJECT" --zone="$ZONA" --format='value(users)' | tr -d '[:space:]')"
+  USERS="$(gcloud compute disks describe "$D" --zone="$ZONA" --format='value(users)' | tr -d '[:space:]')"
   if [[ -z "$USERS" ]]; then
     echo "[montar_raid5] Acoplando $D a $VM..."
-    gcloud compute instances attach-disk "$VM" --disk="$D" --device-name="$D" --project="$PROJECT" --zone="$ZONA" --quiet
+    gcloud compute instances attach-disk "$VM" --disk="$D" --device-name="$D" --zone="$ZONA" --quiet
   elif [[ "$USERS" == *"/instances/$VM" ]]; then
     echo "[montar_raid5] $D ya está acoplado a $VM."
   else
@@ -64,7 +60,7 @@ for D in "${DISCOS[@]}"; do DEVS+=("/dev/disk/by-id/google-$D"); done
 DEVS_STR="${DEVS[*]}"
 
 echo "[montar_raid5] Creando RAID 5 en la VM (mdadm)..."
-gcloud compute ssh "$VM" --project="$PROJECT" --zone="$ZONA" --command "
+gcloud compute ssh "$VM" --zone="$ZONA" --command "
 set -euo pipefail
 DISCOS=($DEVS_STR)
 PUNTO='$PUNTO'

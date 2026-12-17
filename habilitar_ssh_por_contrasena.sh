@@ -10,7 +10,6 @@ Habilita acceso SSH por contraseña en una VM de Linux (GCP).
 - La contraseña se pide por prompt (no se pasa por argumentos).
 
 Variables opcionales:
-  PROJECT   Proyecto GCP (por defecto: fca758)
 EOF
 }
 
@@ -22,13 +21,12 @@ fi
 NOMBRE="$1"
 ZONA="${2:-}"
 USUARIO="${3:-ubuntu}"
-PROJECT="${PROJECT:-fca758}"
 
 if [[ -z "$ZONA" ]]; then
-  ZONA="$(gcloud compute instances list --project="$PROJECT" --filter="name=($NOMBRE)" --format="value(zone.basename())" | head -n1 | tr -d '\r')"
+  ZONA="$(gcloud compute instances list --filter="name=($NOMBRE)" --format="value(zone.basename())" | head -n1 | tr -d '\r')"
 fi
 if [[ -z "$ZONA" ]]; then
-  echo "[habilitar_ssh_por_contrasena] No se encontró la VM '$NOMBRE' en el proyecto $PROJECT." >&2
+  echo "[habilitar_ssh_por_contrasena] No se encontró la VM '$NOMBRE' en el." >&2
   exit 2
 fi
 
@@ -47,8 +45,8 @@ fi
 
 PASS_B64="$(printf '%s' "$PASS1" | base64 | tr -d '\n')"
 
-echo "[habilitar_ssh_por_contrasena] Configurando SSH por contraseña en $NOMBRE (zona $ZONA, proyecto $PROJECT, usuario $USUARIO)..."
-gcloud compute ssh "$USUARIO@$NOMBRE" --zone="$ZONA" --project="$PROJECT" --command "
+echo "[habilitar_ssh_por_contrasena] Configurando SSH por contraseña en $NOMBRE (zona $ZONA,, usuario $USUARIO)..."
+gcloud compute ssh "$USUARIO@$NOMBRE" --zone="$ZONA" --command "
 set -euo pipefail
 PASS=\$(printf '%s' '$PASS_B64' | base64 -d)
 echo '$USUARIO:'\"\$PASS\" | sudo chpasswd
