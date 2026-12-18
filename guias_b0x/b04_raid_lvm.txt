@@ -1,0 +1,267 @@
+================================================================================
+ B04 — RAID Y LVM
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B04_RAID_LVM.md
+ Tiempo: 2 h | Coste: ~0,20 € | Evaluador: ./Evaluador/evaluar.sh storage
+================================================================================
+
+OBJETIVO
+--------
+RAID 1 y RAID 5 persistentes, simulación de fallo/reconstrucción y LVM ampliado
+en caliente. Es el ejercicio más largo y el que más trampas tiene.
+
+ENUNCIADO (apartados)
+---------------------
+1. Crear y adjuntar 5 discos de 10 GB: raid1-a, raid1-b, raid5-a, raid5-b, raid5-c.
+2. RAID 1 con los dos primeros en /mnt/raid1; verificar tamaño útil.
+3. RAID 5 con los tres restantes en /mnt/raid5; verificar tamaño útil.
+4. Persistencia: mdadm.conf + update-initramfs + fstab por UUID.
+5. Reiniciar y comprobar que se ensamblan y montan solos.
+6. Simular fallo de un disco del RAID 5, degradado, retirar y añadir uno nuevo
+   hasta [UUU].
+7. LVM con disco extra: PV -> VG -> LV de 5 GB, formatear, montar y ampliar
+   5 GB en caliente.
+
+VARIABLES
+---------
+  ZONA=us-central1-a  VM=servidor-ga110  LOGIN=ga110
+  MD1=/dev/md1  MD5=/dev/md5  MNT1=/mnt/raid1  MNT5=/mnt/raid5  MNT_LVM=/mnt/lvm
+  VG=vgdatos  LV=lvdatos
+
+HERRAMIENTA AUTOMÁTICA
+----------------------
+  ~/ARSO/Estudio/scripts/raid_lvm_automatico.sh
+  - Dry-run por defecto; --apply ejecuta; --cleanup borra.
+  - Flags: --login, --vm, --disk-size, --raid1-disks, --raid5-disks, --lvm-disks,
+    --vg, --lv, --lv-size, --md1, --md5, --mnt1, --mnt5, --mnt-lvm, --repl-disk.
+  - Usa /dev/disk/by-id/google-<nombre>. Avisa del fix del LVM.
+  - Validado con bash -n y dry-runs (normal, alterno y cleanup).
+
+--------------------------------------------------------------------------------
+ PASO 0 — Crear los discos (consola o LockIn)
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Compute Engine > Discos > Crear disco (x5), 10 GB pd-standard, us-central1-a:
+    raid1-a, raid1-b, raid5-a, raid5-b, raid5-c
+  Luego Instancias > servidor-ga110 > Editar > Adjuntar cada uno.
+
+TERMINAL:
+  cd ~/ARSO/LockIn
+  for d in raid1-a raid1-b raid5-a raid5-b raid5-c; do
+    ./crear_disco.sh $d 10 us-central1-a
+    ./acoplar_disco.sh servidor-ga110 $d us-central1-a
+  done
+
+  # O con el script automático (crea VM, discos y monta; sin --auto-ssh imprime
+  # los comandos para pegar desde Cloud Shell):
+  cd ~/ARSO/Estudio && ./scripts/raid_lvm_automatico.sh --apply
+
+DENTRO DE LA VM:
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+  # Deben aparecer sdb..sdf de 10G sin sistema de ficheros.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — RAID 1 (/dev/md1 en /mnt/raid1)
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo apt update && sudo apt install -y mdadm lvm2
+
+  sudo mdadm --create /dev/md1 --level=1 --raid-devices=2 \
+    /dev/disk/by-id/google-raid1-a /dev/disk/by-id/google-raid1-b
+
+  sudo mkfs.ext4 /dev/md1
+  sudo mkdir -p /mnt/raid1
+  sudo mount /dev/md1 /mnt/raid1
+  sudo chown -R ga110:ga110 /mnt/raid1
+
+  cat /proc/mdstat
+  sudo mdadm --detail /dev/md1     # State: clean, 2/2
+  df -h /mnt/raid1                 # ~9,8G (de 2x10G, se aprovecha la mitad)
+
+ARGUMENTO:
+  RAID 1 = espejo. Toda la información se escribe en los dos discos. Espacio útil
+  = el del disco más pequeño. Tolera el fallo de un disco sin pérdida.
+
+TRAMPA:
+  Si un disco tiene firma previa: "appears to contain an ext2fs file system".
+  Solución: sudo wipefs -a /dev/disk/by-id/google-raid1-a  (NUNCA en disco con datos).
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — RAID 5 (/dev/md5 en /mnt/raid5)
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo mdadm --create /dev/md5 --level=5 --raid-devices=3 \
+    /dev/disk/by-id/google-raid5-a /dev/disk/by-id/google-raid5-b \
+    /dev/disk/by-id/google-raid5-c
+
+  sudo mkfs.ext4 /dev/md5
+  sudo mkdir -p /mnt/raid5
+  sudo mount /dev/md5 /mnt/raid5
+  sudo chown -R ga110:ga110 /mnt/raid5
+
+  cat /proc/mdstat
+  sudo mdadm --detail /dev/md5     # 3/3, [UUU]
+  df -h /mnt/raid5                 # ~19,6G (n-1 discos útiles)
+
+ARGUMENTO:
+  RAID 5 distribuye paridad entre los discos. Espacio útil = (n-1) x tamaño.
+  Con 3 discos de 10G -> 20G. Tolera UN fallo. Si fallan dos, se pierde todo.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Persistencia (mdadm.conf + initramfs + fstab)
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo mdadm --detail --scan | sudo tee -a /etc/mdadm/mdadm.conf
+  sudo update-initramfs -u
+
+  UUID1=$(sudo blkid -s UUID -o value /dev/md1)
+  UUID5=$(sudo blkid -s UUID -o value /dev/md5)
+  echo "UUID=$UUID1 /mnt/raid1 ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+  echo "UUID=$UUID5 /mnt/raid5 ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+
+  sudo mount -a
+  findmnt --verify --verbose
+
+  grep -n ARRAY /etc/mdadm/mdadm.conf
+  grep -n raid /etc/fstab
+
+POR QUÉ TRES SITIOS:
+  - mdadm.conf: para que mdadm reconozca los arrays al arrancar.
+  - update-initramfs: para que el initramfs tenga el mdadm.conf y pueda ensamblar
+    el RAID antes de montar root (si el RAID fuera root, imprescindible).
+  - fstab por UUID: montaje automático estable.
+
+TRAMPA REAL:
+  Añadir el ARRAY dos veces (tee -a repetido) genera líneas duplicadas. Usar
+  grep antes de añadir o limpiar el fichero.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Reiniciar y verificar ensamblado
+--------------------------------------------------------------------------------
+  # Desde consola o gcloud:
+  gcloud compute instances reset servidor-ga110 --zone=us-central1-a
+
+TRAS EL REINICIO:
+  cat /proc/mdstat          # md1 [UU] y md5 [UUU]
+  findmnt /mnt/raid1 /mnt/raid5
+  df -h /mnt/raid1 /mnt/raid5
+  cat /mnt/raid1/prueba.txt   # si se creó antes del reboot, sigue ahí
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Simular fallo y reconstruir el RAID 5
+--------------------------------------------------------------------------------
+CREAR EL DISCO DE REPUESTO (consola o LockIn):
+  cd ~/ARSO/LockIn
+  ./crear_disco.sh raid5-repl 10 us-central1-a
+  ./acoplar_disco.sh servidor-ga110 raid5-repl us-central1-a
+
+FALLAR Y QUITAR UN DISCO:
+DENTRO DE LA VM:
+  sudo mdadm --manage /dev/md5 --fail /dev/disk/by-id/google-raid5-c
+  sudo mdadm --manage /dev/md5 --remove /dev/disk/by-id/google-raid5-c
+  cat /proc/mdstat     # md5 :3 nodes, 2 active, [U_U] -> degraded
+
+AÑADIR EL REPUESTO:
+  sudo mdadm --manage /dev/md5 --add /dev/disk/by-id/google-raid5-repl
+  watch cat /proc/mdstat    # esperar a [UUU] (puede tardar minutos)
+  sudo mdadm --detail /dev/md5
+
+ARGUMENTO:
+  El array queda DEGRADED pero sigue funcionando (más lento). Al añadir el
+  disco nuevo, mdadm reconstruye la paridad automáticamente. En producción se
+  sustituye el disco cuanto antes: durante la reconstrucción un segundo fallo
+  sería fatal.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — LVM y ampliación en caliente
+--------------------------------------------------------------------------------
+CREAR DISCO LVM (consola o LockIn):
+  ./crear_disco.sh lvm1 10 us-central1-a
+  ./acoplar_disco.sh servidor-ga110 lvm1 us-central1-a
+
+DENTRO DE LA VM:
+  # 1) PV, VG, LV (5 GB iniciales)
+  sudo pvcreate /dev/disk/by-id/google-lvm1
+  sudo vgcreate vgdatos /dev/disk/by-id/google-lvm1
+  sudo lvcreate -n lvdatos -L 5G vgdatos
+
+  # 2) Formatear, montar y prueba
+  sudo mkfs.ext4 /dev/vgdatos/lvdatos
+  sudo mkdir -p /mnt/lvm
+  sudo mount /dev/vgdatos/lvdatos /mnt/lvm
+  sudo chown -R ga110:ga110 /mnt/lvm
+  echo "lvm ok" | sudo tee /mnt/lvm/prueba-lvm.txt
+  df -h /mnt/lvm      # ~4,9G
+  sudo lvs            # LSize 5,00g
+  sudo vgs            # VFree ~5G
+
+  # 3) AMPLIAR EN CALIENTE — FIX IMPORTANTE
+  sudo lvextend -l +100%FREE -r /dev/vgdatos/lvdatos
+
+  df -h /mnt/lvm      # ~9,8G
+  sudo lvs            # LSize ~10g
+  sudo vgs            # VFree 0
+  cat /mnt/lvm/prueba-lvm.txt   # intacto
+
+FIX QUE FALLÓ EN EL LAB:
+  `sudo lvextend -L +5G -r /dev/vgdatos/lvdatos` falló por falta de 1 extent:
+  pedía 1280 extents y solo quedaban 1279 (metadatos LVM).
+  Usar SIEMPRE `sudo lvextend -l +100%FREE -r /dev/vgdatos/lvdatos`.
+
+OTRO GOTCHA REAL DEL LAB:
+  `df -h /mnt/lvm` mostraba el disco ROOT (/dev/sdd1) porque el LV estaba
+  desmontado. Arreglo:
+    sudo vgchange -ay vgdatos
+    sudo mount /dev/vgdatos/lvdatos /mnt/lvm
+    findmnt /mnt/lvm     # debe mostrar /dev/mapper/vgdatos-lvdatos
+
+PERSISTENCIA DEL LVM (opcional pero recomendable):
+  echo "UUID=$(sudo blkid -s UUID -o value /dev/vgdatos/lvdatos) /mnt/lvm ext4 defaults,nofail 0 2" \
+    | sudo tee -a /etc/fstab
+  sudo mount -a
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh storage
+
+ESPERADO: RAID1 clean 2/2, RAID5 clean 3/3 tras rebuild, montajes presentes,
+fstab por UUID, mdadm.conf con ARRAY, LV ~10G y prueba-lvm.txt intacto.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA TOTAL (la que ejecutamos al cerrar B04)
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo umount /mnt/raid1 /mnt/raid5 /mnt/lvm 2>/dev/null
+  sudo mdadm --stop /dev/md1 /dev/md5 2>/dev/null
+  sudo sed -i '/mnt\/raid1\|mnt\/raid5\|mnt\/lvm/d' /etc/fstab
+  sudo sed -i '/^ARRAY/d' /etc/mdadm/mdadm.conf
+  sudo update-initramfs -u
+  sudo mount -a
+
+DESDE TU MÁQUINA (gcloud):
+  for d in lvm1 raid1-a raid1-b raid5-a raid5-b raid5-c raid5-repl; do
+    gcloud compute instances detach-disk servidor-ga110 --zone=us-central1-a --disk=$d --quiet
+  done
+  gcloud compute disks delete lvm1 raid1-a raid1-b raid5-a raid5-b raid5-c raid5-repl \
+    --zone=us-central1-a --quiet
+  gcloud compute snapshots list --format="value(name)" | while read -r s; do
+    gcloud compute snapshots delete "$s" --quiet
+  done
+  gcloud compute disks remove-resource-policies servidor-ga110 --zone=us-central1-a \
+    --resource-policies=default-schedule-1 2>&1 | tail -1   # si existe
+  gcloud compute resource-policies delete default-schedule-1 --region=us-central1 --quiet 2>/dev/null || true
+
+VERIFICACIÓN DE LIMPIEZA:
+  # 0 VMs, 0 discos, 0 snapshots, 0 imágenes, 0 políticas, 0 IPs
+  cd ~/ARSO/Estudio && ./scripts/inventario.sh | tail -6
+  # -> "Sin avisos evidentes"
+
+--------------------------------------------------------------------------------
+ PREGUNTAS DE EXAMEN (respuesta corta)
+--------------------------------------------------------------------------------
+P1. RAID 5 con 3 discos de 10G -> 20G útiles, tolera 1 fallo.
+P2. Si quitas un disco en caliente: degradado, sigue funcionando (más lento).
+P3. RAID 1 vs RAID 5: espejo (50%, tolera 1) vs paridad (n-1, tolera 1).
+P4. ¿Por qué no monta tras reboot? Falta mdadm.conf/update-initramfs o UUID erróneo.
+P5. ¿Ventaja de LVM? Redimensionar en caliente, añadir discos al VG, snapshots.
+P6. ¿Disco más pequeño en RAID 5? El array toma el tamaño del menor.

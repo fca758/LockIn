@@ -1,0 +1,267 @@
+================================================================================
+ B09 — DOCKER, SWARM Y SSHFS
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B09_Docker_Swarm.md
+ Tiempo: 2,5 h | Coste: ~0,35 € | Evaluador: ./Evaluador/evaluar.sh servicios
+================================================================================
+
+OBJETIVO
+--------
+Volumen compartido entre hosts con SSHFS, Swarm con 3 nodos y 5 réplicas, stack
+con proxy y recuperación tras reinicio del servidor de volúmenes.
+
+ENUNCIADO (apartados)
+---------------------
+1. Crear docker-$LOGIN con cloud-init que instale Docker/Compose y añada ubuntu
+   al grupo docker.
+2. Crear voldocker-$LOGIN de 10 GB, montarlo en /home/ubuntu/$LOGIN con index.html
+   y script-$LOGIN.sh.
+3. Desplegar 3 nodos: nodo1, nodo2, nodo3.
+4. En nodo1, montar volumen remoto con plugin SSHFS (sshvolumen-$LOGIN).
+5. Ejecutar app-nodo1-$LOGIN (Nginx) sirviendo el index.html del volumen.
+6. Inicializar Swarm en nodo1 y unir nodo2 y nodo3 como workers.
+7. Desplegar app-cluster-$LOGIN con 5 réplicas y comprobarlo desde nodo2.
+8. Stack con central y sucursal + proxy; verificar subdominios.
+9. Reiniciar docker-$LOGIN y demostrar qué hay que hacer para recuperar montajes.
+
+VARIABLES
+---------
+  LOGIN=ga110  ZONE=us-central1-a
+  HOST=docker-ga110  NODOS=nodo1-ga110,nodo2-ga110,nodo3-ga110
+  VOL=voldocker-ga110  SSHVOL=sshvolumen-ga110
+
+--------------------------------------------------------------------------------
+ PASO 0 — Crear el servidor de volúmenes con Docker
+--------------------------------------------------------------------------------
+CONSOLA WEB: crear VM Ubuntu 22.04 e2-medium 10 GB, tags docker-vm.
+TERMINAL / LockIn:
+  cd ~/ARSO/LockIn
+  ./crear_ubuntu_docker.sh docker-ga110 us-central1-a
+
+CLOUD-INIT (equivale al script, si el enunciado lo pide):
+  #cloud-config
+  packages: [docker.io, docker-compose, sshfs]
+  runcmd:
+    - usermod -aG docker ubuntu
+    - systemctl enable --now docker
+
+VERIFICACIÓN:
+  gcloud compute ssh docker-ga110 --zone=us-central1-a --command='docker --version; id ubuntu'
+  # ubuntu debe estar en el grupo docker
+
+TRAMPA:
+  Si "permission denied" al usar docker: newgrp docker o cerrar sesión y volver.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Disco compartido voldocker-ga110
+--------------------------------------------------------------------------------
+  ./crear_disco.sh voldocker-ga110 10 us-central1-a
+  ./acoplar_disco.sh docker-ga110 voldocker-ga110 us-central1-a
+
+DENTRO DE docker-ga110:
+  sudo mkfs.ext4 /dev/disk/by-id/google-voldocker-ga110
+  sudo mkdir -p /home/ubuntu/ga110
+  sudo mount /dev/disk/by-id/google-voldocker-ga110 /home/ubuntu/ga110
+  UUID=$(sudo blkid -s UUID -o value /dev/disk/by-id/google-voldocker-ga110)
+  echo "UUID=$UUID /home/ubuntu/ga110 ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+  sudo mount -a
+
+  echo '<h1>Volumen compartido — ga110</h1>' | sudo tee /home/ubuntu/ga110/index.html
+  echo '#!/bin/bash
+echo "script ga110"' | sudo tee /home/ubuntu/ga110/script-ga110.sh
+  sudo chmod +x /home/ubuntu/ga110/script-ga110.sh
+
+GOTCHA DEL LAB:
+  Tras REINICIAR docker-ga110, los montajes SSHFS de los nodos quedan colgados.
+  Hay que reiniciar Docker en los consumidores (apartado 9).
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Tres nodos
+--------------------------------------------------------------------------------
+  for i in 1 2 3; do
+    ./crear_ubuntu_docker.sh nodo$i-ga110 us-central1-a
+  done
+
+ANOTAR LAS IPS INTERNAS:
+  for i in 1 2 3; do ./ip_maquina.sh nodo$i-ga110 us-central1-a; done
+  IP_DOCKER=$(gcloud compute instances describe docker-ga110 --zone=us-central1-a \
+              --format='get(networkInterfaces[0].networkIP)')
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Plugin SSHFS y volumen en nodo1
+--------------------------------------------------------------------------------
+EN TODOS LOS NODOS (el plugin debe estar donde pueda programarse el contenedor):
+  sudo apt update && sudo apt install -y sshfs
+  docker plugin install vieux/sshfs DEBUG=1 sshkey.source=/home/ubuntu/.ssh/id_rsa || true
+  docker plugin ls     # debe aparecer vieux/sshfs:latest enabled=true
+
+GENERAR CLAVE EN docker-ga110 Y DISTRIBUIRLA:
+  # En docker-ga110:
+  sudo -u ubuntu ssh-keygen -t ed25519 -f /home/ubuntu/.ssh/id_rsa -N ''
+  cat /home/ubuntu/.ssh/id_rsa.pub >> /home/ubuntu/.ssh/authorized_keys
+
+  # Copiar la PRIVADA a nodo1,nodo2,nodo3 (gcloud scp):
+  for i in 1 2 3; do
+    gcloud compute scp ubuntu@docker-ga110:/home/ubuntu/.ssh/id_rsa \
+      ubuntu@nodo$i-ga110:/home/ubuntu/.ssh/id_rsa --zone=us-central1-a
+  done
+
+EN nodo1 CREAR EL VOLUMEN:
+  docker volume create --driver vieux/sshfs \
+    -o sshcmd=ubuntu@$IP_DOCKER:/home/ubuntu/ga110 \
+    -o allow_other \
+    -o StrictHostKeyChecking=no \
+    -o identityfile=/home/ubuntu/.ssh/id_rsa \
+    sshvolumen-ga110
+
+  docker volume ls | grep sshvolumen-ga110
+
+TRAMPA REAL:
+  El plugin SSHFS necesita el host key aceptado. Si no, falla con
+  "Host key verification failed". Añadir StrictHostKeyChecking=no o aceptar
+  la clave con ssh-keyscan.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — app-nodo1-ga110 sirviendo el volumen
+--------------------------------------------------------------------------------
+EN nodo1:
+  docker run -d --name app-nodo1-ga110 \
+    -v sshvolumen-ga110:/usr/share/nginx/html -p 8081:80 nginx
+  curl http://localhost:8081
+  # <h1>Volumen compartido — ga110</h1>
+
+COMPROBAR COMPARTICIÓN DESDE nodo2:
+  # En nodo2, crear el mismo volumen SSHFS y:
+  docker run --rm -v sshvolumen-ga110:/datos ubuntu cat /datos/index.html
+  # Debe mostrar el MISMO contenido creado en nodo1.
+
+PREGUNTA DE EXAMEN:
+  ¿Cómo demuestras que el volumen se comparte entre hosts?
+  Creas un fichero desde un contenedor en nodo1 y lo lees desde otro contenedor
+  en nodo2. Si ambos ven el fichero, es el mismo volumen remoto.
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Inicializar Swarm
+--------------------------------------------------------------------------------
+EN nodo1 (leader):
+  docker swarm init --advertise-addr <IP_PRIVADA_NODO1>
+  # Copiar el token que imprime (SWMTKN-...)
+
+EN nodo2 y nodo3 (workers):
+  docker swarm join --token <TOKEN> <IP_PRIVADA_NODO1>:2377
+
+EN nodo1:
+  docker node ls
+  # 1 nodo con * (leader/manager) + 2 workers
+
+ABRIR PUERTOS EN GCP:
+  cd ~/ARSO/LockIn
+  ./abrir_puerto.sh allow-app-ga110 tcp:8081 docker-vm
+  ./abrir_puerto.sh allow-cluster-ga110 tcp:8080 docker-vm
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — app-cluster-ga110 con 5 réplicas
+--------------------------------------------------------------------------------
+EN nodo1 (manager):
+  docker service create --name app-cluster-ga110 --replicas 5 \
+    --mount type=volume,source=sshvolumen-ga110,target=/usr/share/nginx/html \
+    -p 8080:80 nginx
+
+  docker service ls
+  docker service ps app-cluster-ga110
+  # Los 5 contenedores se reparten entre nodo1, nodo2 y nodo3.
+
+DESDE nodo2:
+  curl http://<IP_DE_NODO2>:8080    # responde (Swarm enruta aunque no haya réplica local)
+
+PREGUNTA DE EXAMEN:
+  ¿Dónde se ejecutan los contenedores? En los nodos que elige el scheduler
+  (normalmente workers); el manager también puede ejecutar si no se restringe.
+
+TRAMPA:
+  "no such volume" en un worker -> el plugin SSHFS o el volumen no existe en ese
+  nodo. Crear el volumen en TODOS los nodos donde pueda programarse.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Stack con central, sucursal y proxy
+--------------------------------------------------------------------------------
+EN nodo1:
+  cat > /home/ubuntu/ga110/docker-stack.yml <<'EOF'
+version: '3.8'
+services:
+  proxy:
+    image: jwilder/nginx-proxy
+    ports: ["80:80"]
+    volumes: ["/var/run/docker.sock:/tmp/docker.sock:ro"]
+    deploy: { placement: { constraints: [node.role == manager] } }
+  central:
+    image: nginx
+    environment: ["VIRTUAL_HOST=central.ejemplo.com"]
+    volumes: ["sshvolumen-ga110:/usr/share/nginx/html"]
+  sucursal:
+    image: nginx
+    environment: ["VIRTUAL_HOST=sucursal.ejemplo.com"]
+    volumes: ["sshvolumen-ga110:/usr/share/nginx/html"]
+volumes:
+  sshvolumen-ga110:
+    external: true
+EOF
+  docker stack deploy -c /home/ubuntu/ga110/docker-stack.yml servweb
+  docker stack services servweb
+
+PRUEBAS:
+  curl -H "Host: central.ejemplo.com" http://<IP_NODO1>
+  curl -H "Host: sucursal.ejemplo.com" http://<IP_NODO1>
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Reinicio de docker-ga110 y recuperación
+--------------------------------------------------------------------------------
+  gcloud compute instances reset docker-ga110 --zone=us-central1-a
+
+SÍNTOMA:
+  Los contenedores de los nodos pierden el volumen: "transport endpoint is not
+  connected". El punto de montaje SSHFS quedó colgado.
+
+RECUPERACIÓN (documentar en el vídeo):
+  # En cada nodo:
+  sudo fusermount -uz /var/lib/docker/plugins 2>/dev/null || true
+  sudo systemctl restart docker
+  docker volume inspect sshvolumen-ga110   # vuelve a responder
+
+ARGUMENTO:
+  SSHFS es un montaje de usuario que no sobrevive al reinicio del servidor.
+  En producción se usaría un sistema de archivos distribuido real (NFS/Gluster)
+  o un volumen gestionado por la nube; aquí basta con reiniciar Docker.
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh servicios
+
+ESPERADO: docker info OK, volumen sshvolumen, página del volumen, docker node ls
+1+2, servicio 5/5, stack arriba, pasos de recuperación documentados.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA (CRÍTICA: 4 VMs)
+--------------------------------------------------------------------------------
+  # En nodo1 (manager):
+  docker stack rm servweb
+  docker service rm app-cluster-ga110 app-nodo1-ga110 2>/dev/null || true
+  # En cada nodo: docker swarm leave -f
+
+  cd ~/ARSO/LockIn
+  for i in 1 2 3; do ./borrar_maquina.sh nodo$i-ga110 us-central1-a -y; done
+  ./desacoplar_disco.sh docker-ga110 voldocker-ga110 us-central1-a
+  gcloud compute disks delete voldocker-ga110 --zone=us-central1-a --quiet
+  ./borrar_maquina.sh docker-ga110 us-central1-a -y
+  ./cerrar_puerto.sh allow-app-ga110 -y
+  ./cerrar_puerto.sh allow-cluster-ga110 -y
+  ./resumen_proyecto.sh
+
+--------------------------------------------------------------------------------
+ PREGUNTAS DE EXAMEN (respuesta corta)
+--------------------------------------------------------------------------------
+P1. ¿Dónde corren los contenedores de un servicio Swarm? En nodos elegidos por el scheduler.
+P2. ¿Cómo demuestras volumen compartido? Escribir en nodo1 y leer en nodo2.
+P3. ¿ Qué pasa si reinicias el servidor SSHFS? Montajes colgados; reiniciar Docker.
+P4. run vs service: run = contenedor local sin HA; service = réplicas y self-healing.
+P5. ¿Cómo sobrevive al reinicio? restart: always; en Swarm se reconcilia solo.

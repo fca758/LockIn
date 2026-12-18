@@ -1,0 +1,294 @@
+================================================================================
+ B02 — CÓMPUTO, SSH Y ACCESO WEB
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B02_Computo_SSH.md
+ Tiempo: 90 min | Coste: ~0,05 € | Evaluador: ./Evaluador/evaluar.sh compute
+================================================================================
+
+OBJETIVO
+--------
+Crear una VM, entrar por clave SSH, crear el usuario gerente con su propia clave,
+publicar shellinabox por HTTP, crear una imagen y programar el apagado.
+
+ENUNCIADO (apartados)
+---------------------
+1. Crear servidor-$LOGIN (e2-micro, Debian 12, pd-standard 10 GB) en red default.
+2. Autorizar la clave $LOGIN-ssh-key a nivel de proyecto (OS Login desactivado).
+3. Verificar acceso con ssh -i sin contraseña.
+4. Crear usuario gerente con sudo y clave propia; demostrar que NO entra con la
+   clave de $LOGIN.
+5. Instalar shellinabox en el puerto 4200 sin SSL; demostrar que SSH sigue vivo.
+6. Crear imagen privada img-servidor-$LOGIN desde el disco.
+7. Configurar apagado automático a las 23:00 (consola o cron).
+
+VARIABLES DEL EJERCICIO
+-----------------------
+  LOGIN=ga110   VM=servidor-ga110   ZONE=us-central1-a
+  CLAVE_LOCAL=~/.ssh/ga110-ssh-key  (en B02 original; en el lab se regeneró en Cloud Shell)
+
+--------------------------------------------------------------------------------
+ PASO 0 — Preparar la clave SSH (fuera de la VM)
+--------------------------------------------------------------------------------
+TERMINAL:
+  ssh-keygen -t ed25519 -f ~/.ssh/ga110-ssh-key -N '' -C ga110
+  ls -l ~/.ssh/ga110-ssh-key*
+
+CONSOLA WEB (forma preferida por el usuario):
+  ☰ > Compute Engine > Metadatos > pestaña "Claves SSH" > Editar > Agregar elemento.
+  Pegar TODA la línea de ~/.ssh/ga110-ssh-key.pub (ssh-ed25519 AAAA... ga110).
+  Guardar.
+
+  En la pestaña "Metadatos" (clave/valor), añadir:
+    enable-oslogin = FALSE
+  (A nivel proyecto; si se pone solo en la VM, se pierde al recrearla.)
+
+¿POR QUÉ OS Login a FALSE?
+  Con OS Login=TRUE, GCP ignora las claves de metadatos y usa IAM/Google Identity;
+  el `ssh -i clave usuario@IP` de la práctica NO funciona. Con FALSE, GCP usa
+  las claves SSH de metadatos, que es lo que pide el enunciado.
+
+TRAMPA REAL DEL LAB:
+  La clave local ~/.ssh/ga110-ssh-key dejó de servir porque se regeneró una en
+  Cloud Shell y se subió a metadatos. Si sale "Permission denied (publickey)",
+  usa Cloud Shell para conectarte, o vuelve a pegar la .pub correcta en metadatos.
+  Si falla por host key: ssh-keygen -R <IP>.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Crear la VM
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Compute Engine > Instancias > Crear instancia:
+    Nombre: servidor-ga110
+    Región/Zona: us-central1 / us-central1-a
+    Máquina: e2-micro
+    Disco de arranque: Debian GNU/Linux 12, 10 GB, pd-standard
+    Red: default
+    Etiquetas de red: allow-ssh
+    Crear.
+
+TERMINAL (equivalente):
+  cd ~/ARSO/LockIn
+  ./crear_debian_base.sh servidor-ga110 us-central1-a
+
+  # O gcloud directo:
+  gcloud compute instances create servidor-ga110 --zone=us-central1-a \
+    --machine-type=e2-micro --image-family=debian-12 --image-project=debian-cloud \
+    --boot-disk-size=10GB --boot-disk-type=pd-standard --tags=allow-ssh
+
+CON LockIn (script existente):
+  ./crear_debian_base.sh servidor-ga110 us-central1-a
+  ./ip_maquina.sh servidor-ga110 us-central1-a   # guardar la IP externa
+
+VERIFICACIÓN:
+  gcloud compute instances list --filter="name=servidor-ga110" \
+    --format="table(name,status,machineType.basename(),networkInterfaces[0].accessConfigs[0].natIP)"
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Autorizar la clave a nivel de proyecto
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Compute Engine > Metadatos > "Claves SSH" > Editar.
+  Añadir la línea pública de ga110-ssh-key.pub. Guardar.
+  Asegurar enable-oslogin=FALSE en la pestaña "Metadatos".
+
+TERMINAL (equivalente, si no se usa consola):
+  gcloud compute project-info add-metadata \
+    --metadata=ssh-keys="ga110:$(cat ~/.ssh/ga110-ssh-key.pub)",enable-oslogin=FALSE
+
+CONCEPTO:
+  El formato es "usuario:clave pública". GCP inyecta la clave en
+  ~usuario/.ssh/authorized_keys de todas las VMs del proyecto (salvo las que
+  tengan OS Login activo o claves propias).
+
+VERIFICACIÓN:
+  gcloud compute project-info describe --format="value(metadata.items)" | grep -E "ssh-keys|enable-oslogin"
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Probar SSH por clave (sin contraseña)
+--------------------------------------------------------------------------------
+TERMINAL:
+  IP=$(gcloud compute instances describe servidor-ga110 --zone=us-central1-a \
+       --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i ~/.ssh/ga110-ssh-key ga110@$IP \
+    'hostname; whoami; id'
+
+ESPERADO:
+  servidor-ga110
+  ga110
+  uid=... (ga110) gid=... groups=...
+
+SI FALLA:
+  - "Permission denied (publickey)": clave equivocada en metadatos u OS Login=TRUE.
+  - Timeout: falta regla de firewall para tcp:22 con el tag allow-ssh.
+    CONSOLA: VPC Network > Reglas de firewall > Crear allow-ssh-ga110, tcp:22,
+             origen 0.0.0.0/0, etiqueta destino allow-ssh.
+    TERMINAL: cd ~/ARSO/LockIn && ./abrir_puerto.sh allow-ssh-ga110 tcp:22 allow-ssh
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Usuario gerente + aislamiento de claves
+--------------------------------------------------------------------------------
+DENTRO DE LA VM (conectado como ga110):
+  sudo adduser gerente
+  sudo usermod -aG sudo gerente
+  sudo mkdir -p /home/gerente/.ssh
+  sudo ssh-keygen -t ed25519 -f /home/gerente/.ssh/id_ed25519 -N '' -C gerente-ga110
+  sudo chown -R gerente:gerente /home/gerente/.ssh
+  sudo chmod 700 /home/gerente/.ssh && sudo chmod 600 /home/gerente/.ssh/authorized_keys 2>/dev/null || true
+  cat /home/gerente/.ssh/id_ed25519.pub   # copiar esta línea
+
+AÑADIR LA CLAVE DE GERENTE A METADATOS DEL PROYECTO:
+  CONSOLA: Metadatos > Claves SSH > Agregar elemento:
+    gerente:<pegar línea pública anterior>
+  (IMPORTANTE: la clave va bajo el nombre "gerente", NO bajo "ga110".)
+
+COPIAR LA PRIVADA A TU MÁQUINA (para probar):
+  Desde tu terminal:
+    gcloud compute scp ga110@servidor-ga110:/home/gerente/.ssh/id_ed25519 \
+      ~/.ssh/gerente-ga110 --zone=us-central1-a
+    chmod 600 ~/.ssh/gerente-ga110
+
+PRUEBA 1 — gerente entra con su clave:
+  ssh -i ~/.ssh/gerente-ga110 gerente@$IP 'whoami; sudo whoami'
+  # gerente
+  # root
+
+PRUEBA 2 — gerente NO entra con la clave de ga110 (aislamiento):
+  ssh -i ~/.ssh/ga110-ssh-key gerente@$IP 'whoami'
+  # Permission denied (publickey)
+
+ARGUMENTO:
+  GCP inyecta cada clave en el usuario indicado en metadatos. La clave de ga110
+  nunca acaba en /home/gerente/.ssh/authorized_keys, por eso falla. Es justo lo
+  que quiere demostrar el apartado.
+
+VERIFICACIÓN adicional dentro de la VM:
+  sudo cat /home/gerente/.ssh/authorized_keys
+  id gerente   # debe estar en sudo
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — shellinabox en el puerto 4200 sin SSL
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo apt update
+  sudo apt install -y shellinabox
+  sudo nano /etc/default/shellinabox
+
+  Dejar la línea:
+    SHELLINABOX_ARGS="--no-beep --disable-ssl"
+
+  TRAMPA REAL: NO añadir --port=4200 a SHELLINABOX_ARGS. El puerto ya está
+  fijado por SHELLINABOX_PORT=4200 en ese mismo fichero. Añadirlo hace que el
+  servicio no arranque o escuche en otro puerto.
+
+  sudo systemctl enable --now shellinabox
+  sudo systemctl restart shellinabox
+  sudo systemctl status shellinabox --no-pager
+
+ABRIR EL PUERTO 4200 EN GCP (consola o LockIn):
+  ./abrir_puerto.sh allow-shellinabox-ga110 tcp:4200 allow-ssh
+  O consola: Reglas de firewall > allow-shellinabox-ga110, tcp:4200,
+             origen 0.0.0.0/0, etiqueta allow-ssh.
+
+PRUEBA DESDE TU MÁQUINA:
+  curl -I http://$IP:4200
+  # HTTP/1.1 200 OK  (o 302)
+
+  Navegador: http://$IP:4200 -> login con gerente.
+  shellinabox usa PAM: ga110 no tiene contraseña, así que entra con gerente
+  (o ponle una con `sudo passwd ga110`).
+
+DEMOSTRAR QUE SSH SIGUE VIVO:
+  nc -zv $IP 22
+  # succeeded!
+
+TRAMPA REAL DEL LAB:
+  Si dentro de shellinabox sale "Error opening terminal: xterm-kitty":
+    sudo apt install -y ncurses-term
+    export TERM=xterm-256color
+
+VERIFICACIÓN:
+  ss -tlnp | grep 4200
+  journalctl -u shellinabox --no-pager | tail -20
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Imagen privada img-servidor-ga110 desde el disco
+--------------------------------------------------------------------------------
+CONSOLA WEB (más fiable):
+  1. Parar la VM (coherencia del disco):
+     ☰ > Compute Engine > Instancias > servidor-ga110 > Detener.
+  2. ☰ > Compute Engine > Discos > servidor-ga110 (disco de arranque) >
+     "Crear imagen": nombre img-servidor-ga110, ubicación us-central1.
+
+TERMINAL:
+  gcloud compute instances stop servidor-ga110 --zone=us-central1-a
+  gcloud compute images create img-servidor-ga110 \
+    --source-disk=servidor-ga110 --source-disk-zone=us-central1-a
+  gcloud compute instances start servidor-ga110 --zone=us-central1-a
+
+ARGUMENTO:
+  Parar la VM evita capturar un sistema de ficheros a medias. La imagen es un
+  artefacto GLOBAL (no de zona) y permite crear nuevas VMs con shellinabox ya
+  instalado. "Privada" = no compartida con otros proyectos.
+
+VERIFICACIÓN:
+  gcloud compute images describe img-servidor-ga110 \
+    --format="table(name,status,sourceDisk,selfLink)"
+
+  # Probar creando una VM desde la imagen:
+  gcloud compute instances create prueba-img-ga110 --zone=us-central1-a \
+    --machine-type=e2-micro --image=img-servidor-ga110 --tags=allow-ssh
+  # comprobar: ssh ... 'which shellinabox'
+  gcloud compute instances delete prueba-img-ga110 --zone=us-central1-a --quiet
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Apagado automático a las 23:00
+--------------------------------------------------------------------------------
+CONSOLA WEB (opción preferida):
+  ☰ > Compute Engine > Instancias > servidor-ga110 > Editar >
+  "Programación" / "Apagar automáticamente" > Habilitar > 23:00 >
+  Zona horaria Europe/Madrid > Guardar.
+
+TERMINAL (cron dentro de la VM, con gcloud instalado):
+  sudo crontab -e
+  0 23 * * * /usr/bin/gcloud compute instances stop servidor-ga110 --zone=us-central1-a --quiet
+
+  (O `0 23 * * * /sbin/shutdown -h now` para apagar solo el SO.)
+
+ARGUMENTO:
+  Apagar a una hora fija reduce coste: una e2-micro parada no factura cómputo
+  (sí el disco). Es la estrategia de ahorro que pide el apartado 9 de la P1.
+
+VERIFICACIÓN:
+  CONSOLA: la VM muestra "Apagado automático: 23:00".
+  TERMINAL: sudo crontab -l | grep '0 23'
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh compute
+
+ESPERADO: VM RUNNING e2-micro, SSH por clave OK, gerente en sudo, clave de ga110
+rechazada para gerente, curl 4200 OK, puerto 22 abierto, imagen presente, apagado
+programado.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  gcloud compute images delete img-servidor-ga110 --quiet
+  cd ~/ARSO/LockIn
+  ./borrar_maquina.sh servidor-ga110 us-central1-a -y
+  ./cerrar_puerto.sh allow-shellinabox-ga110 -y
+  ./cerrar_puerto.sh allow-ssh-ga110 -y
+  ./resumen_proyecto.sh
+
+  Conservar la VM si se va a encadenar B03 encima (el enunciado lo permite).
+
+--------------------------------------------------------------------------------
+ TRAMPAS RECAPITULADAS
+--------------------------------------------------------------------------------
+- OS Login TRUE ignora tus claves: poner enable-oslogin=FALSE.
+- La clave de metadatos va como "usuario:clave.pub"; si no, no entra nadie.
+- shellinabox: NO pasar --port=4200 en SHELLINABOX_ARGS; reiniciar siempre.
+- shellinabox usa PAM: ga110 sin contraseña -> entrar con gerente.
+- xterm-kitty dentro de la VM: instalar ncurses-term / TERM=xterm-256color.
+- IP cambiante: SourceRanges desactualizado -> firewall en 0.0.0.0/0 en el lab.
+- Imagen desde disco: parar la VM primero para coherencia.

@@ -1,0 +1,314 @@
+================================================================================
+ B10 — GKE Y VOLÚMENES PERSISTENTES
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B10_GKE.md
+ Tiempo: 2,5 h | Coste: ~0,40 € | Evaluador: ./Evaluador/evaluar.sh k8s
+================================================================================
+
+OBJETIVO
+--------
+Crear un clúster GKE zonal, desplegar pods sin y con Service tipo LoadBalancer,
+usar un PVC persistente, escalar réplicas y activar autoscaling de nodos.
+
+ENUNCIADO (apartados)
+---------------------
+1. Crear $LOGIN-cluster zonal con 3 nodos e2-small y disco de 20 GB.
+2. Obtener credenciales y verificar versión y nodos.
+3. Crear un pod nginx-$LOGIN SIN servicio; comprobar que no es accesible desde fuera.
+4. Borrar el pod, crear un Deployment y exponerlo con Service tipo LoadBalancer.
+5. Personalizar la página ("Hola, soy $LOGIN") y verificar por la IP externa.
+6. Crear PVC de 30 GB (nginx-disk), montarlo en /var/www/html y comprobar que la
+   personalización persiste al borrar y recrear el pod.
+7. Escalar a 10 réplicas y comprobar el reparto entre nodos.
+8. Activar autoscaling de nodos de 0 a 5 y demostrar que funciona con carga.
+9. Borrar Deployment, Service y PVC y explicar qué se conserva.
+
+VARIABLES
+---------
+  LOGIN=ga110  CLUSTER=ga110-cluster  ZONE=us-central1-a  REGION=us-central1
+
+API NECESARIA (habilitar por bloque, decisión del lab)
+------------------------------------------------------
+  gcloud services enable container.googleapis.com --project=arso-lab-ga110-2
+CONSOLA: ☰ > APIs y servicios > Biblioteca > "Kubernetes Engine API" > Habilitar.
+
+--------------------------------------------------------------------------------
+ PASO 0 — Comprobar identidad y cuota
+--------------------------------------------------------------------------------
+  gcloud config configurations activate lab
+  gcloud config list
+  gcloud compute regions describe us-central1 \
+    --format="table(quotas.metric,quotas.limit,quotas.usage)" \
+    | grep -E "CPUS|IN_USE_ADDRESSES|DISKS_TOTAL_GB"
+
+ARGUMENTO: 3 nodos e2-small = 3 CPUs y 3 IPs (o 1 IP del LB). Si la cuota está
+justa, el clúster no se crea. El PRIMER clúster zonal es gratis por cuenta de
+facturación (free tier de GKE), pero los nodos sí se facturan.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Crear el clúster zonal
+--------------------------------------------------------------------------------
+CONSOLA WEB (recomendado):
+  1. ☰ > Kubernetes Engine > Clústeres > Crear clúster.
+  2. Nombre: ga110-cluster.
+  3. Ubicación: Zonal, us-central1-a.
+  4. Nodos: 3, tipo e2-small, disco de arranque 20 GB.
+  5. Crear.
+
+TERMINAL:
+  gcloud container clusters create ga110-cluster \
+    --zone=us-central1-a \
+    --num-nodes=3 \
+    --machine-type=e2-small \
+    --disk-size=20GB \
+    --project=arso-lab-ga110-2
+
+VERIFICACIÓN:
+  gcloud container clusters list --format="table(name,status,zone,currentNodeCount)"
+  # ga110-cluster  RUNNING  us-central1-a  3
+
+ZONAL vs REGIONAL (pregunta de examen):
+  Zonal: el control plane está en una zona; más barato (el primero gratis), pero
+  si falla la zona, se cae. Regional: replica el control plane en 3 zonas; más
+  caro y resistente. El enunciado pide ZONAL.
+
+TRAMPA: el nombre del clúster termina en "-cluster" y el login va delante.
+Si lo llamas "cluster-ga110", el evaluador no lo encuentra.
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Credenciales, versión y nodos
+--------------------------------------------------------------------------------
+TERMINAL:
+  gcloud container clusters get-credentials ga110-cluster --zone=us-central1-a
+  kubectl version --short
+  kubectl config current-context        # debe apuntar a ga110-cluster
+  kubectl get nodes -o wide
+  # 3 nodos Ready, e2-small, disco 20G
+
+ARGUMENTO:
+  get-credentials escribe el context en ~/.kube/config. Si tienes varios
+  clústeres, kubectl puede apuntar a otro: revisar SIEMPRE current-context.
+  Es la trampa número 1 de B10.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Pod aislado (sin Service): NO accesible desde fuera
+--------------------------------------------------------------------------------
+TERMINAL:
+  kubectl run nginx-ga110 --image=nginx
+  kubectl get pods
+  kubectl get pod nginx-ga110 -o jsonpath='{.status.podIP}'; echo
+  kubectl describe pod nginx-ga110 | grep -i ip
+
+DEMOSTRAR QUE NO ES ACCESIBLE:
+  Desde tu máquina:
+    IP_POD=$(kubectl get pod nginx-ga110 -o jsonpath='{.status.podIP}')
+    curl --max-time 5 http://$IP_POD        # timeout / no route to host
+
+  ¿POR QUÉ? La IP del pod es interna de la VPC (rango de pods). No hay ninguna
+  regla de firewall ni forwarding rule que la exponga. Un POD SIN SERVICE no
+  tiene IP estable ni balanceo; solo es alcanzable desde dentro del clúster.
+
+  Comprobación positiva desde DENTRO del clúster (sí responde):
+    kubectl run curl-prueba --image=curlimages/curl --rm -it --restart=Never -- \
+      curl -s http://$IP_POD | head -5
+
+ARGUMENTO (pregunta de examen):
+  "¿Por qué no se accede al pod desde fuera?" → Porque no tiene Service. El
+  Service es la abstracción que da una IP virtual (ClusterIP) o pública
+  (LoadBalancer) y balancea entre pods.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Deployment + Service LoadBalancer
+--------------------------------------------------------------------------------
+BORRAR EL POD SUELTO:
+  kubectl delete pod nginx-ga110
+
+CREAR EL DEPLOYMENT:
+  kubectl create deployment web-ga110 --image=nginx
+  kubectl get deploy web-ga110
+  # READY 1/1
+
+EXPONER CON LOADBALANCER:
+  kubectl expose deployment web-ga110 --type=LoadBalancer --port=80 --target-port=80
+  kubectl get svc -w
+  # web-ga110  LoadBalancer  10.x.x.x  <EXTERNAL-IP>  80:31234/TCP
+
+  (Esperar 1-2 minutos hasta que EXTERNAL-IP deje de estar <pending>.)
+
+SELF-HEALING (pregunta de examen):
+  Borrar el pod del Deployment y ver cómo vuelve:
+    kubectl delete pod $(kubectl get pods -l app=web-ga110 -o jsonpath='{.items[0].metadata.name}')
+    kubectl get pods        # aparece uno nuevo con otro nombre
+  El Deployment vigila el número de réplicas y recrea el pod. El pod suelto del
+  apartado 3 NO se recrea: nadie lo gestiona.
+
+VERIFICACIÓN:
+  IP_LB=$(kubectl get svc web-ga110 -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+  echo $IP_LB
+  curl -I http://$IP_LB      # HTTP/1.1 200 OK (página nginx por defecto)
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Personalizar la página "Hola, soy ga110"
+--------------------------------------------------------------------------------
+CON kubectl exec:
+  POD=$(kubectl get pods -l app=web-ga110 -o jsonpath='{.items[0].metadata.name}')
+  kubectl exec $POD -- sh -c 'echo "<h1>Hola, soy ga110</h1>" > /usr/share/nginx/html/index.html'
+  curl -s http://$IP_LB      # <h1>Hola, soy ga110</h1>
+
+OPCIÓN MÁS ROBUSTA: ConfigMap montado como fichero (no depende de exec):
+  kubectl create configmap html-ga110 --from-literal=index.html='<h1>Hola, soy ga110</h1>'
+  kubectl patch deployment web-ga110 --type=merge -p='{
+    "spec":{"template":{"spec":{"containers":[
+      {"name":"nginx","volumeMounts":[
+        {"name":"html","mountPath":"/usr/share/nginx/html/index.html","subPath":"index.html"}]}
+    ],"volumes":[{"name":"html","configMap":{"name":"html-ga110"}}]}}}}'
+
+ADVERTENCIA: el cambio con exec se PIERDE al borrar el pod (el FS vuelve a la
+imagen). Eso es justo lo que demuestra el apartado 6 con el PVC.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — PVC de 30 GB y persistencia
+--------------------------------------------------------------------------------
+CREAR EL PVC (aprovisionamiento dinámico):
+  cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nginx-disk
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 30Gi
+EOF
+
+  kubectl get pvc nginx-disk
+  # NAME         STATUS  VOLUME  CAPACITY  ACCESS MODES
+  # nginx-disk   Bound   pvc-... 30Gi      RWO
+
+RECONFIGURAR EL DEPLOYMENT PARA MONTARLO EN /usr/share/nginx/html:
+  kubectl patch deployment web-ga110 --type=merge -p='{
+    "spec":{"template":{"spec":{"containers":[
+      {"name":"nginx","volumeMounts":[{"name":"webdata","mountPath":"/usr/share/nginx/html"}]}
+    ],"volumes":[{"name":"webdata","persistentVolumeClaim":{"claimName":"nginx-disk"}}]}}}}'
+
+ESCRIBER LA PÁGINA EN EL PVC Y VERIFICAR:
+  POD=$(kubectl get pods -l app=web-ga110 -o jsonpath='{.items[0].metadata.name}')
+  kubectl exec $POD -- sh -c 'echo "<h1>Hola, soy ga110 — persiste</h1>" > /usr/share/nginx/html/index.html'
+  curl -s http://$IP_LB    # Hola, soy ga110 — persiste
+
+BORRAR EL POD Y RECREAR (la prueba de persistencia):
+  kubectl delete pod $POD
+  kubectl get pods -w     # esperar al nuevo pod Running
+  curl -s http://$IP_LB
+  # <h1>Hola, soy ga110 — persiste</h1>   ← el contenido sobrevive
+
+¿POR QUÉ? El PVC apunta a un disco persistente de GCE (Compute Engine persistent
+disk) que NO depende del pod. Al recrear el pod, se vuelve a montar el mismo
+volumen con los mismos datos. Sin PVC, el FS vuelve a la imagen nginx limpia.
+
+VERIFICACIÓN:
+  kubectl describe pvc nginx-disk | grep -E "Status|Volume|Capacity"
+  gcloud compute disks list --format="table(name,sizeGb,zone)" | grep pvc
+
+TRAMPA:
+  PVC en Pending → revisar kubectl describe pvc: puede no existir StorageClass
+  o haberse agotado la cuota de disco. En GKE la StorageClass "standard" viene
+  por defecto, pero el disco se crea en la zona del clúster.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Escalar a 10 réplicas
+--------------------------------------------------------------------------------
+  kubectl scale deployment web-ga110 --replicas=10
+  kubectl get pods -o wide
+  # 10 pods, repartidos entre los 3 nodos
+
+  kubectl get deploy web-ga110
+  # DESIRED 10  CURRENT 10  UP-TO-DATE 10  AVAILABLE 10
+
+ARGUMENTO (pregunta de examen):
+  "¿Escalar pods incrementa el coste?" No directamente: los pods comparten los
+  3 nodos. El coste lo marcan los NODOS (y el disco del PVC, 30 GB). Escalar
+  nodos sí incrementa el coste. Ojo: con 10 pods RWO montando el MISMO PVC, solo
+  los que caen en el nodo que tiene el disco pueden arrancar: ReadWriteOnce
+  permite un solo nodo. En GKE con el driver de PV, Kubernetes mueve los pods
+  al nodo del volumen; por eso muchos quedarán Pending. Es un fenómeno esperado
+  y se comenta en el vídeo: para 10 réplicas con FS compartido haría falta
+  ReadWriteMany (Filestore) o replication.
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Autoscaling de nodos (0 a 5)
+--------------------------------------------------------------------------------
+TERMINAL:
+  gcloud container clusters update ga110-cluster --zone=us-central1-a \
+    --enable-autoscaling --min-nodes=0 --max-nodes=5
+
+CONSOLA WEB:
+  ☰ > Kubernetes Engine > Clústeres > ga110-cluster > Editar >
+  "Autoescalado de nodos" > Habilitar > Mínimo 0, Máximo 5 > Guardar.
+
+VERIFICACIÓN:
+  gcloud container clusters describe ga110-cluster --zone=us-central1-a \
+    --format="value(autoscaling)"
+  # enableNodeAutoprovisioning: false; nodePools[].autoscaling: {minNodeCount: 0, maxNodeCount: 5, enabled: true}
+
+DEMOSTRAR QUE FUNCIONA CON CARGA:
+  # Subir réplicas a 30 fuerza nuevos nodos:
+  kubectl scale deployment web-ga110 --replicas=30
+  kubectl get nodes -w        # aparecen nodos nuevos hasta 5
+  # Bajar carga:
+  kubectl scale deployment web-ga110 --replicas=1
+  kubectl get nodes -w        # los nodos sobrantes se eliminan (hasta min 0)
+
+ARGUMENTO:
+  El autoscaling de PODS (HPA) cambia réplicas; el de NODOS (cluster autoscaler)
+  cambia la infraestructura. Con min=0, el clúster puede quedarse sin nodos y
+  GKE sigue facturando el control plane (gratis el primero).
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — Borrar y explicar qué se conserva
+--------------------------------------------------------------------------------
+  kubectl delete deployment web-ga110
+  kubectl delete svc web-ga110
+  kubectl delete pvc nginx-disk
+
+EXPLICACIÓN (pregunta de examen):
+  - Al borrar el DEPLOYMENT desaparecen los pods; el ReplicaSet ya no los recrea.
+  - Al borrar el SERVICE desaparece la IP del balanceador (y su forwarding rule).
+  - Al borrar el PVC se libera el claim, pero el DISCO subyacente puede quedar
+    comoPV "Released" o eliminarse según la policy (Delete por defecto en la
+    StorageClass standard). Si la política es Retain, el disco sigue facturando:
+    hay que borrarlo a mano. Es la trampa de coste de B12.
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh k8s
+
+ESPERADO: clúster RUNNING zonal, 3 nodos Ready, deploy READY, svc con
+EXTERNAL-IP, curl con mensaje personalizado, PVC Bound, persistencia tras borrar
+pod, réplicas repartidas, autoscaling enabled.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA (CRÍTICA: el clúster factura mientras exista)
+--------------------------------------------------------------------------------
+  kubectl delete deployment,svc,pvc --all
+  gcloud container clusters delete ga110-cluster --zone=us-central1-a --quiet
+
+COMPROBAR DISCOS HUÉRFANOS:
+  gcloud compute disks list --format="table(name,sizeGb,zone)" | grep -E "pvc|gke"
+  gcloud compute disks delete <disco-huerfano> --zone=us-central1-a --quiet
+
+  cd ~/ARSO/Estudio && ./scripts/inventario.sh | tail -6
+  # -> "Sin avisos evidentes"
+
+--------------------------------------------------------------------------------
+ TRAMPAS RECAPITULADAS
+--------------------------------------------------------------------------------
+- Pod sin Service = IP interna, inaccesible desde fuera (es lo que pide el apartado 3).
+- kubectl apuntando a otro clúster: kubectl config current-context.
+- EXTERNAL-IP <pending> hay que esperar (1-2 min) con kubectl get svc -w.
+- exec sobre escribe en el FS del pod: se pierde al borrarlo; PVC lo conserva.
+- PVC Pending: revisar StorageClass/cuota de disco con kubectl describe pvc.
+- ReadWriteOnce + 10 réplicas: solo monta en un nodo; usar Filestore para RWM.
+- Borrar PVC puede dejar el disco facturando: revisar compute disks list.
+- Al borrar el clúster, revisar siempre discos huérfanos.

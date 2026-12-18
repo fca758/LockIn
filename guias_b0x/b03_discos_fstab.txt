@@ -1,0 +1,259 @@
+================================================================================
+ B03 — DISCOS, FSTAB Y COPIAS
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B03_Discos_Fstab.md
+ Tiempo: 90 min | Coste: ~0,10 € | Evaluador: ./Evaluador/evaluar.sh storage
+================================================================================
+
+OBJETIVO
+--------
+Añadir un disco persistente, montarlo por UUID, hacerlo persistente, redimensionar
+en caliente, crear snapshot/imágenes y restaurar.
+
+ENUNCIADO (apartados)
+---------------------
+1. Crear vol-$LOGIN de 20 GB pd-standard y adjuntarlo a servidor-$LOGIN.
+2. Formatear ext4, montar en /mnt/disks/mnt_dir y dar permisos al usuario.
+3. Montaje automático por UUID.
+4. Crear prueba.txt, reiniciar y demostrar que sigue ahí.
+5. Redimensionar a 40 GB y ampliar el FS sin reiniciar.
+6. Snapshot vol-$LOGIN-snap, imagen desde el snapshot e imagen directa del disco.
+7. Restaurar el snapshot en un disco nuevo y comprobar contenido.
+
+VARIABLES
+---------
+  LOGIN=ga110  VM=servidor-ga110  DISCO=vol-ga110  MNT=/mnt/disks/mnt_dir
+  ZONA=us-central1-a
+
+REQUISITO PREVIO: VM servidor-ga110 de B02 (si la borramos, recrearla igual).
+
+--------------------------------------------------------------------------------
+ PASO 0 — Comprobar el estado de la VM y del disco
+--------------------------------------------------------------------------------
+TERMINAL:
+  cd ~/ARSO/Estudio && ./scripts/inventario.sh
+  gcloud compute instances describe servidor-ga110 --zone=us-central1-a \
+    --format="table(name,status,disks[].deviceName)"
+
+DENTRO DE LA VM:
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+  # sda = arranque 10G, todavía no hay sdb
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Crear y adjuntar vol-ga110 (20 GB)
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  1. ☰ > Compute Engine > Discos > Crear disco:
+       Nombre: vol-ga110
+       Zona: us-central1-a
+       Tipo: Disco persistente estándar (pd-standard)
+       Tamaño: 20 GB
+  2. ☰ > Compute Engine > Instancias > servidor-ga110 > Editar >
+     "Discos adicionales" > Adjuntar disco existente > vol-ga110 > Guardar.
+
+TERMINAL / LockIn:
+  cd ~/ARSO/LockIn
+  ./crear_disco.sh vol-ga110 20 us-central1-a
+  ./acoplar_disco.sh servidor-ga110 vol-ga110 us-central1-a
+
+  # O gcloud directo:
+  gcloud compute disks create vol-ga110 --zone=us-central1-a --size=20GB --type=pd-standard
+  gcloud compute instances attach-disk servidor-ga110 --zone=us-central1-a \
+    --disk=vol-ga110 --device-name=vol-ga110 --mode=rw
+
+VERIFICACIÓN:
+  gcloud compute disks describe vol-ga110 --zone=us-central1-a \
+    --format="value(users)"   # debe incluir /instances/servidor-ga110
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Formatear ext4 y montar
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+  # Confirmar cuál es el disco nuevo de 20G. USAR SIEMPRE by-id, NO /dev/sdb:
+
+  sudo mkfs.ext4 /dev/disk/by-id/google-vol-ga110
+  sudo mkdir -p /mnt/disks/mnt_dir
+  sudo mount /dev/disk/by-id/google-vol-ga110 /mnt/disks/mnt_dir
+  sudo chown -R ga110:ga110 /mnt/disks/mnt_dir
+
+  findmnt /mnt/disks/mnt_dir
+  df -h /mnt/disks/mnt_dir   # ~20G, NO el root de 10G
+
+¿POR QUÉ by-id?
+  El orden sdb/sdc puede cambiar entre arranques (especialmente con RAID).
+  /dev/disk/by-id/google-<nombre-del-disco> es estable y lo genera GCP.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Montaje automático por UUID
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  UUID=$(sudo blkid -s UUID -o value /dev/disk/by-id/google-vol-ga110)
+  echo "UUID=$UUID /mnt/disks/mnt_dir ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+
+  sudo mount -a                 # validar ANTES de reiniciar
+  findmnt --verify --verbose
+  cat /etc/fstab
+
+ARGUMENTO:
+  - UUID identifica el SISTEMA DE FICHEROS, no el dispositivo. Sobrevive a
+    cambios de orden de discos.
+  - `nofail` evita que la VM no arranque si el disco no está presente (clave al
+    crear imágenes/snapshots: la copia puede intentar montar un disco inexistente).
+  - El `0 2` final = no volcar / comprobar en arranque (no es root).
+
+TRAMPA REAL:
+  Copiar mal el UUID y reiniciar puede dejar la VM en modo emergency. Validar
+  siempre con `sudo mount -a` y `findmnt --verify` ANTES del reboot.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Persistencia tras reinicio
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  echo "contenido B03 ga110" | sudo tee /mnt/disks/mnt_dir/prueba.txt
+
+REINICIAR:
+  Desde consola: Instancias > servidor-ga110 > Reiniciar.
+  O: gcloud compute instances reset servidor-ga110 --zone=us-central1-a
+
+TRAS EL REINICIO (volver a entrar por SSH):
+  cat /mnt/disks/mnt_dir/prueba.txt
+  findmnt /mnt/disks/mnt_dir
+  df -h /mnt/disks/mnt_dir
+
+ESPERADO: el fichero sigue y el disco está montado solo.
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Redimensionar a 40 GB sin reiniciar
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Compute Engine > Discos > vol-ga110 > Editar > Tamaño: 40 GB > Guardar.
+
+TERMINAL:
+  gcloud compute disks resize vol-ga110 --zone=us-central1-a --size=40GB
+
+DENTRO DE LA VM (crecimiento en caliente):
+  sudo resize2fs /dev/disk/by-id/google-vol-ga110
+  df -h /mnt/disks/mnt_dir    # ~39G (el FS ya ve el espacio nuevo)
+  sudo lsblk                  # el disco ya muestra 40G
+
+ARGUMENTO:
+  GCP amplía el disco en caliente, pero el sistema de ficheros NO crece solo:
+  hace falta resize2fs. Si hubiera tabla de particiones, antes haría falta
+  `sudo growpart /dev/sdb 1`.
+
+PREGUNTA DE EXAMEN:
+  Antes de resize2fs, `lsblk` ve 40G pero `df` sigue viendo 20G: ¿por qué?
+  Porque df muestra el tamaño del FS, no del dispositivo de bloque.
+
+TRAMPA:
+  GCP NO permite REDUCIR discos persistentes. Para bajar de tamaño hay que crear
+  uno nuevo y copiar los datos.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Snapshot + dos imágenes
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  1. ☰ > Compute Engine > Discos > vol-ga110 > Crear instantánea:
+       Nombre: vol-ga110-snap, Zona: us-central1-a.
+  2. ☰ > Compute Engine > Imágenes > Crear imagen:
+       Nombre: img-vol-ga110, Origen: instantánea vol-ga110-snap.
+  3. ☰ > Compute Engine > Discos > vol-ga110 > Crear imagen:
+       Nombre: img2-vol-ga110 (directa del disco).
+
+TERMINAL:
+  gcloud compute disks snapshot vol-ga110 --zone=us-central1-a \
+    --snapshot-names=vol-ga110-snap
+  gcloud compute images create img-vol-ga110 --source-snapshot=vol-ga110-snap
+  gcloud compute images create img2-vol-ga110 \
+    --source-image=vol-ga110 --source-disk-zone=us-central1-a
+
+  # O (más directo para imagen desde disco):
+  gcloud compute images create img2-vol-ga110 \
+    --source-disk=vol-ga110 --source-disk-zone=us-central1-a
+
+DIFERENCIA PARA DEFENDER:
+  - Snapshot: copia incremental point-in-time de un DISCO (backup/restore).
+  - Imagen: artefacto global para crear instancias o discos (plantilla).
+  La imagen desde snapshot parte de la copia; la directa la hace GCP del disco.
+
+GOTCHA REAL DEL LAB (B04):
+  La consola puede crear automáticamente una política de snapshots diarios
+  `default-schedule-1` (retención 14 días) y generar 14 snapshots sin querer.
+  Antes de borrar el disco, desadjuntar la política:
+    gcloud compute disks remove-resource-policies vol-ga110 \
+      --zone=us-central1-a --resource-policies=default-schedule-1
+    gcloud compute resource-policies delete default-schedule-1 --region=us-central1
+
+VERIFICACIÓN:
+  gcloud compute snapshots list --format="value(name)" | grep vol-ga110
+  gcloud compute images list --no-standard-images --format="value(name)" | grep vol
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Restaurar el snapshot en un disco nuevo
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Compute Engine > Discos > Crear disco > "Crear desde instantánea" >
+  Instantánea vol-ga110-snap > Nombre: vol-restore-ga110, Zona us-central1-a.
+
+TERMINAL:
+  gcloud compute disks create vol-restore-ga110 --zone=us-central1-a \
+    --source-snapshot=vol-ga110-snap --type=pd-standard
+
+  gcloud compute instances attach-disk servidor-ga110 --zone=us-central1-a \
+    --disk=vol-restore-ga110 --device-name=vol-restore-ga110 --mode=rw
+
+DENTRO DE LA VM (montar el disco restaurado en OTRO punto):
+  sudo mkdir -p /mnt/restore
+  sudo mount /dev/disk/by-id/google-vol-restore-ga110 /mnt/restore
+  cat /mnt/restore/prueba.txt    # "contenido B03 ga110"
+  lsblk -f | grep -E "vol-ga110|vol-restore"
+
+TRAMPA:
+  Si el disco restaurado tiene el MISMO UUID que el original (por ser copia),
+  montarlo a la vez puede confundir fstab. Por eso se monta manualmente por
+  by-id en /mnt/restore y no se añade a fstab.
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh storage
+
+ESPERADO: disco adjunto, findmnt montado, fstab con UUID+nofail, prueba.txt tras
+reboot, df ~39G, snapshot presente, 2 imágenes, restore con contenido.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  # Dentro de la VM:
+  sudo umount /mnt/restore /mnt/disks/mnt_dir 2>/dev/null
+
+  # Quitar la línea del disco del fstab (usar la UUID real):
+  sudo sed -i '/mnt_dir/d' /etc/fstab
+  sudo mount -a
+
+  # Desde tu máquina:
+  cd ~/ARSO/LockIn
+  ./desacoplar_disco.sh servidor-ga110 vol-ga110 us-central1-a
+  ./desacoplar_disco.sh servidor-ga110 vol-restore-ga110 us-central1-a
+  gcloud compute disks delete vol-ga110 vol-restore-ga110 --zone=us-central1-a --quiet
+  gcloud compute snapshots delete vol-ga110-snap --quiet
+  gcloud compute images delete img-vol-ga110 img2-vol-ga110 --quiet
+  ./resumen_proyecto.sh
+
+--------------------------------------------------------------------------------
+ PREGUNTAS DE EXAMEN (respuesta corta)
+--------------------------------------------------------------------------------
+P1. ¿Por qué UUID y no /dev/sdb?
+R: El orden de dispositivos cambia entre arranques; el UUID identifica el FS.
+
+P2. ¿Por qué df y lsblk no coinciden tras ampliar?
+R: lsblk ve el dispositivo (40G); df ve el FS hasta resize2fs.
+
+P3. ¿Se puede reducir el disco a 10G?
+R: No en GCP. Crear uno nuevo y copiar.
+
+P4. Snapshot vs imagen.
+R: Snapshot = copia de un disco; imagen = plantilla global para instancias.
+
+P5. ¿Cuánto cuesta el volumen?
+R: pd-standard ~0,04 $/GB/mes; 40 GB ~1,6 $/mes. Apagar la VM NO lo abarata.

@@ -1,0 +1,232 @@
+================================================================================
+ B06 — REDES GCP
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B06_Redes_GCP.md
+ Tiempo: 90 min | Coste: ~0,05 € | Evaluador: ./Evaluador/evaluar.sh red
+================================================================================
+
+OBJETIVO
+--------
+VPC custom, subredes, firewall por tags, DNS interno, Cloud NAT e IP estática.
+
+ENUNCIADO (apartados)
+---------------------
+1. net-$LOGIN custom con subnet-a (10.0.0.0/24) y subnet-b (10.0.1.0/24).
+2. net2-$LOGIN aislada con subnet2 (192.168.2.0/24).
+3. Reglas: SSH solo desde tu IP a tag ssh; ICMP interno; HTTP/HTTPS a tag web.
+4. mv-a en subnet-a y mv-b en subnet-b; ping por IP y por nombre DNS.
+5. Cloud NAT en net-$LOGIN; MV sin IP pública sale a Internet.
+6. IP estática para mv-a; sobrevive a stop/start.
+7. Documentar flujo con traceroute y tcpdump.
+
+VARIABLES
+---------
+  LOGIN=ga110  REGION=us-central1  ZONE=us-central1-a
+  TU_IP=$(curl -s ifconfig.me)   # IP pública desde la que te conectas
+
+--------------------------------------------------------------------------------
+ PASO 0 — Comprobar tu IP pública
+--------------------------------------------------------------------------------
+  curl -s ifconfig.me
+  # La usarás en source-ranges con /32. Si tu IP cambia, SSH dejará de entrar.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Redes y subredes (CONSOLA primero)
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Red de VPC > Redes VPC > Crear red VPC:
+    Nombre: net-ga110
+    Modo: Personalizado (custom)
+    MTU: 1460 (recomendado en GCP)
+    Subredes:
+      - subnet-a : us-central1 : 10.0.0.0/24
+      - subnet-b : us-central1 : 10.0.1.0/24
+    Crear.
+
+  Repetir: net2-ga110, custom, subnet2 192.168.2.0/24.
+
+TERMINAL:
+  gcloud compute networks create net-ga110 --subnet-mode=custom --mtu=1460
+  gcloud compute networks subnets create subnet-a \
+    --network=net-ga110 --region=us-central1 --range=10.0.0.0/24
+  gcloud compute networks subnets create subnet-b \
+    --network=net-ga110 --region=us-central1 --range=10.0.1.0/24
+  gcloud compute networks create net2-ga110 --subnet-mode=custom --mtu=1460
+  gcloud compute networks subnets create subnet2 \
+    --network=net2-ga110 --region=us-central1 --range=192.168.2.0/24
+
+AUTO vs CUSTOM (pregunta de examen):
+  Auto crea una subred por región con rangos predefinidos y rutas automáticas.
+  Custom exige definir subredes y da control total de rangos y rutas.
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Reglas de firewall con tags
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Red de VPC > Reglas de firewall > Crear regla (x3):
+
+  1) allow-ssh-ga110
+     Red: net-ga110 | Entrada | Permitir | tcp:22
+     Origen: TU_IP/32 | Etiqueta destino: ssh
+  2) allow-internal-ga110
+     Red: net-ga110 | Entrada | Permitir | tcp,udp,icmp
+     Origen: 10.0.0.0/24,10.0.1.0/24 | Etiqueta destino: ssh
+  3) allow-web-ga110
+     Red: net-ga110 | Entrada | Permitir | tcp:80,tcp:443
+     Origen: 0.0.0.0/0 | Etiqueta destino: web
+
+TERMINAL / LockIn:
+  cd ~/ARSO/LockIn
+  ./abrir_puerto.sh allow-ssh-ga110   tcp:22          ssh   "$TU_IP/32"
+  ./abrir_puerto.sh allow-web-ga110   tcp:80,tcp:443  web
+  gcloud compute firewall-rules create allow-internal-ga110 \
+    --network=net-ga110 --direction=INGRESS --action=ALLOW \
+    --rules=tcp,udp,icmp --source-ranges=10.0.0.0/24,10.0.1.0/24 \
+    --target-tags=ssh --quiet
+
+VERIFICACIÓN:
+  gcloud compute firewall-rules describe allow-ssh-ga110 \
+    --format="value(sourceRanges,targetTags)"
+  # ['TU_IP/32']  ['ssh']
+
+TRAMPA CLÁSICA:
+  Crear la regla con 0.0.0.0/0 y OLVIDAR el tag: se aplica a todas las VMs.
+  O poner el tag pero no ponerlo en la VM: la regla existe pero no se aplica.
+  Comprobar siempre targetTags y las etiquetas de la instancia.
+
+ARGUMENTO:
+  targetTags es el mecanismo de GCP para aplicar una regla solo a ciertas VMs.
+  Sin tag, una regla de red global es un riesgo de seguridad.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — MVs mv-a y mv-b
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  Crear mv-a: Debian 12, e2-micro, subnet-a, tags ssh,web, sin IP externa
+  (la quitamos en el paso 5) o con IP externa temporal para instalar.
+  Crear mv-b: Debian 12, e2-micro, subnet-b, tag ssh.
+
+TERMINAL:
+  gcloud compute instances create mv-a --zone=$ZONE --machine-type=e2-micro \
+    --image-family=debian-12 --image-project=debian-cloud \
+    --network=net-ga110 --subnetwork=subnet-a --tags=ssh,web
+  gcloud compute instances create mv-b --zone=$ZONE --machine-type=e2-micro \
+    --image-family=debian-12 --image-project=debian-cloud \
+    --network=net-ga110 --subnetwork=subnet-b --tags=ssh
+
+PRUEBA DESDE mv-a:
+  IP_B=$(gcloud compute instances describe mv-b --zone=$ZONE \
+         --format='get(networkInterfaces[0].networkIP)')
+  gcloud compute ssh mv-a --zone=$ZONE --command "ping -c 3 $IP_B; ping -c 3 mv-b; getent hosts mv-b"
+
+ESPERADO: ping por IP y por nombre (DNS interno de GCP resuelve nombres de
+instancia dentro de la misma VPC).
+
+¿POR QUÉ NO HAY PING ENTRE net y net2?
+  Porque son VPCs distintas: no hay ruta ni peering. Hace falta un router
+  (B07 Mikrotik) o VPC peering.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Cloud NAT para MV sin IP pública
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Red de VPC > Cloud NAT > Crear configuración de NAT:
+    Nombre: nat-ga110
+    Región: us-central1
+    Red VPC: net-ga110
+    Router: crear uno nuevo r-ga110
+    Subredes: Todas (o subnet-a, subnet-b)
+    Guardar.
+
+TERMINAL:
+  gcloud compute routers create r-ga110 --network=net-ga110 --region=us-central1
+  gcloud compute routers nats create nat-ga110 --router=r-ga110 --region=us-central1 \
+    --nat-all-subnet-ip-ranges --auto-allocate-nat-external-ips
+
+QUITAR IP EXTERNA A mv-a (para demostrar que el NAT da salida):
+  gcloud compute instances delete-access-config mv-a --zone=$ZONE \
+    --access-config-name="External NAT"
+
+DENTRO DE mv-a:
+  curl -s ifconfig.me       # debe devolver una IP del NAT (no la de mv-a)
+  sudo apt update           # debe funcionar
+
+ARGUMENTO:
+  Sin IP pública y sin NAT, la MV no tiene ruta saliente a Internet: no puede
+  actualizar paquetes ni llegar a internet. Cloud NAT hace source-NAT en el borde.
+
+VERIFICACIÓN:
+  gcloud compute routers nats list --router=r-ga110 --region=us-central1
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — IP estática para mv-a
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Red de VPC > IP addresses > Reservar dirección estática:
+    Nombre: ip-mv-a-ga110, Región us-central1.
+  Luego ☰ > Compute Engine > Instancias > mv-a > Editar > Interfaz de red >
+  IP externa: ip-mv-a-ga110.
+
+TERMINAL:
+  IP_ACTUAL=$(gcloud compute instances describe mv-a --zone=$ZONE \
+              --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
+  gcloud compute addresses create ip-mv-a-ga110 --region=us-central1 \
+    --addresses="$IP_ACTUAL"
+
+PRUEBA DE SUPERVIVENCIA:
+  gcloud compute instances stop mv-a --zone=$ZONE
+  gcloud compute instances start mv-a --zone=$ZONE
+  gcloud compute instances describe mv-a --zone=$ZONE \
+    --format='get(networkInterfaces[0].accessConfigs[0].natIP)'
+  # debe ser LA MISMA IP
+
+ARGUMENTO:
+  Una IP efímera se libera al parar la VM; una estática queda reservada al
+  proyecto y se puede reasignar. OJO: reservada pero sin VM asociada empieza a
+  facturarse (coste). Borrarla en la limpieza.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Documentar con traceroute y tcpdump
+--------------------------------------------------------------------------------
+DENTRO DE mv-a:
+  sudo apt install -y traceroute tcpdump
+  traceroute 8.8.8.8
+  sudo tcpdump -i ens4 -nn -c 20 icmp
+
+TRAS EL TRÁFICO:
+  Explicar en el vídeo/info:
+  - traceroute muestra los saltos: primero la gateway 10.0.0.1, luego el NAT.
+  - tcpdump confirma que los paquetes salen por ens4 con la IP interna.
+  - El NAT traduce la IP interna a una pública en el borde de la VPC.
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh red
+
+ESPERADO: redes custom, 3 reglas con tags, ping interno y DNS, NAT activo,
+salida sin IP pública, IP estática tras stop/start.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA (ORDEN IMPORTANTE: VM -> NAT -> router -> IP -> reglas -> subredes -> red)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/LockIn
+  ./borrar_maquina.sh mv-a us-central1-a -y
+  ./borrar_maquina.sh mv-b us-central1-a -y
+  gcloud compute routers nats delete nat-ga110 --router=r-ga110 --region=us-central1 --quiet
+  gcloud compute routers delete r-ga110 --region=us-central1 --quiet
+  gcloud compute addresses delete ip-mv-a-ga110 --region=us-central1 --quiet
+  ./cerrar_puerto.sh allow-ssh-ga110 -y
+  ./cerrar_puerto.sh allow-web-ga110 -y
+  gcloud compute firewall-rules delete allow-internal-ga110 --quiet
+  gcloud compute networks subnets delete subnet-a subnet-b subnet2 --region=us-central1 --quiet
+  gcloud compute networks delete net-ga110 net2-ga110 --quiet
+  ./resumen_proyecto.sh
+
+--------------------------------------------------------------------------------
+ PREGUNTAS DE EXAMEN (respuesta corta)
+--------------------------------------------------------------------------------
+P1. Auto vs custom: auto crea subredes por región; custom las defines tú.
+P2. ¿Por qué no ping entre VPCs? No hay ruta/peering; hace falta router o peering.
+P3. ¿Qué hace targetTags? Limita la regla a VMs con esa etiqueta.
+P4. ¿Por qué no actualiza una MV sin IP pública? Falta Cloud NAT.
+P5. ¿SSH a una sola IP? --source-ranges=TU_IP/32 y --target-tags=ssh.

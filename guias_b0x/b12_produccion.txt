@@ -1,0 +1,535 @@
+================================================================================
+ B12 — PRODUCCIÓN: MIG+LB, CORREO Y LDAP
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B12_Produccion.md
+ Tiempo: 3 h | Coste: ~0,60 € | Evaluador: ./Evaluador/evaluar.sh todo
+================================================================================
+
+OBJETIVO
+--------
+Alta disponibilidad y autoescalado con MIG + balanceador; servicios de red
+persistentes: servidor de correo Axigen y LDAP con phpLDAPadmin; auditoría con
+nmap y política DMZ. Es el ejercicio final y acumula B08, B09 y B10.
+
+ENUNCIADO (apartados)
+---------------------
+Parte A — MIG + balanceador + autoescalado
+  1. Crear servidorweb-$LOGIN con Apache y personalizar la página.
+  2. Crear imagen img-servidorweb-$LOGIN y plantilla plantilla-web-$LOGIN.
+  3. Crear MIG clusterweb-$LOGIN zonal, tamaño 1, autoscaling 1-5 por uso del LB.
+  4. Crear health check, backend service, URL map, target proxy y forwarding rule.
+  5. Verificar IP del LB y ejecutar ab -n 5000 -c 100 para provocar escalado.
+  6. Comprobar que aparecen instancias y que al bajar la carga se reducen.
+Parte B — Correo (Axigen)
+  7. Ejecutar Axigen en Docker, configurar la cuenta de Ana y crear imagen
+     mailserver-$LOGIN.
+  8. Publicarla en Artifact Registry y desplegarla en GKE.
+  9. Exponer puertos 25 (o alternativo), 443 y 9000 por el balanceador.
+ 10. Montar PVC en /var/opt/axigen y demostrar persistencia tras reinicio.
+Parte C — LDAP
+ 11. Desplegar osixia/openldap con dominio prueba.org, organización CloudAdmins
+     y contraseña Admin.
+ 12. Desplegar phpldapadmin conectado al servicio LDAP y exponer por 443.
+ 13. Crear usuarios Ana, Pepe y María; comprobar autenticación y rechazo.
+ 14. Añadir PVC a /var/lib/ldap y /etc/ldap/slapd.d y demostrar persistencia.
+Parte D — Auditoría
+ 15. Ejecutar nmap -sT y nmap -sU desde dentro y desde fuera sobre IPs públicas
+     y privadas.
+ 16. Aplicar DMZ: solo HTTP a net2, sin acceso net2->net3, salida HTTP/HTTPS
+     desde net3.
+
+VARIABLES
+---------
+  LOGIN=ga110  ZONE=us-central1-a  REGION=us-central1
+  LB=web-frontend  MIG=clusterweb-ga110  PLANTILLA=plantilla-web-ga110
+
+--------------------------------------------------------------------------------
+ PASO 0 — APIs e identidad
+--------------------------------------------------------------------------------
+  gcloud config configurations activate lab
+  gcloud config list
+  gcloud services enable compute.googleapis.com container.googleapis.com \
+    artifactregistry.googleapis.com --project=arso-lab-ga110-2
+
+ADVERTENCIA DE COSTE: B12 es el bloque más caro (~0,60 €). No dejar nada vivo
+al terminar. Usar la cuenta lab gauteri0304@gmail.com, NUNCA la institucional.
+
+================================================================================
+ PARTE A — MIG + BALANCEADOR + AUTOESCALADO
+================================================================================
+
+--------------------------------------------------------------------------------
+ A1 — VM base con Apache
+--------------------------------------------------------------------------------
+CONSOLA WEB: crear servidorweb-ga110, Debian 12, e2-small, us-central1-a,
+etiqueta http-server, regla allow-http (tcp:80, 0.0.0.0/0).
+
+TERMINAL:
+  cd ~/ARSO/LockIn
+  ./crear_debian_apache.sh servidorweb-ga110 us-central1-a
+  ./abrir_puerto.sh allow-http-b12-ga110 tcp:80 http-server
+
+DENTRO DE LA VM:
+  echo '<h1>servidorweb-ga110 — B12</h1>' | sudo tee /var/www/html/index.html
+  sudo systemctl reload apache2
+  curl -s localhost        # <h1>servidorweb-ga110 — B12</h1>
+
+--------------------------------------------------------------------------------
+ A2 — Imagen y plantilla de instancia
+--------------------------------------------------------------------------------
+  gcloud compute instances stop servidorweb-ga110 --zone=$ZONE
+  gcloud compute images create img-servidorweb-ga110 \
+    --source-disk=servidorweb-ga110 --source-disk-zone=$ZONE
+  gcloud compute instances start servidorweb-ga110 --zone=$ZONE
+
+  gcloud compute instance-templates create plantilla-web-ga110 \
+    --image=img-servidorweb-ga110 \
+    --machine-type=e2-small \
+    --tags=http-server \
+    --region=$REGION
+
+TRAMPA DEL ENUNCIADO: la plantilla es REGIONAL (--region), no global. Al borrarla
+hará falta --region. Es la trampa explícita del apartado "Si algo falla".
+
+--------------------------------------------------------------------------------
+ A3 — MIG zonal con autoscaling 1-5
+--------------------------------------------------------------------------------
+  gcloud compute instance-groups managed create clusterweb-ga110 \
+    --template=plantilla-web-ga110 --size=1 --zone=$ZONE
+
+  gcloud compute instance-groups managed set-autoscaling clusterweb-ga110 \
+    --zone=$ZONE \
+    --max-num-replicas=5 --min-num-replicas=1 \
+    --target-load-balancing-utilization=0.6
+
+VERIFICACIÓN:
+  gcloud compute instance-groups managed list \
+    --format="table(name,zone,instanceTemplate.basename())"
+  gcloud compute instance-groups managed describe clusterweb-ga110 --zone=$ZONE \
+    --format="value(autoscalingPolicy)"
+
+CONCEPTO: --target-load-balancing-utilization=0.6 = escalar cuando el balanceador
+supere el 60% de capacidad. Otras métricas: CPU, memoria, solicitudes por segundo.
+
+--------------------------------------------------------------------------------
+ A4 — Balanceador (5 piezas, en este orden)
+--------------------------------------------------------------------------------
+CONSOLA WEB (recomendado):
+  ☰ > Red de VPC > Balanceo de carga > Crear balanceador > "HTTP(S) Load
+  Balancing" > Empezar la configuración > Backend service > seleccionar el MIG >
+  nombre web-backend > Crear reglas > web-frontend > Crear.
+
+TERMINAL (las 5 piezas que pide el enunciado):
+  # 1) Health check
+  gcloud compute health-checks create http webcheck --port=80 \
+    --request-path="/" --check-interval=10s --timeout=5s
+
+  # 2) Backend service (global, usa el MIG como backend)
+  gcloud compute backend-services create web-backend \
+    --protocol=HTTP --health-checks=webcheck --global
+  gcloud compute backend-services add-backend web-backend \
+    --instance-group=clusterweb-ga110 --instance-group-zone=$ZONE --global
+
+  # 3) URL map
+  gcloud compute url-maps create web-map --default-service=web-backend
+
+  # 4) Target proxy
+  gcloud compute target-http-proxies create web-proxy --url-map=web-map
+
+  # 5) Forwarding rule (IP global efímera)
+  gcloud compute forwarding-rules create web-frontend \
+    --global --target-http-proxy=web-proxy --ports=80
+
+VERIFICACIÓN:
+  IP_LB=$(gcloud compute forwarding-rules describe web-frontend --global \
+          --format='get(IPAddress)')
+  echo $IP_LB
+  curl -I http://$IP_LB        # puede dar 502 durante 1-2 min
+
+¿POR QUÉ 502 AL PRINCIPIO? El health check aún no ha marcado sana la instancia.
+Esperar y repetir:
+  gcloud compute backend-services get-health web-backend --global
+
+--------------------------------------------------------------------------------
+ A5 — Provocar el escalado con ab
+--------------------------------------------------------------------------------
+DENTRO DE UNA VM de la red (o desde tu máquina):
+  sudo apt install -y apache2-utils
+  ab -n 5000 -c 100 http://$IP_LB/
+
+VERIFICACIÓN (en paralelo, desde tu terminal):
+  watch -n 5 'gcloud compute instance-groups managed list-instances clusterweb-ga110 --zone=us-central1-a --format="table(instance.basename())"'
+  # De 1 instancia a varias (hasta 5).
+
+  gcloud compute instance-groups managed describe clusterweb-ga110 --zone=$ZONE \
+    --format="value(autoscalingPolicy.maxNumReplicas)"
+
+--------------------------------------------------------------------------------
+ A6 — Bajar la carga
+--------------------------------------------------------------------------------
+  Dejar de lanzar peticiones y esperar varios minutos (el autoscaler tiene un
+  periodo de estabilización de ~300 s):
+  gcloud compute instance-groups managed list-instances clusterweb-ga110 \
+    --zone=$ZONE --format="value(instance.basename())" | wc -l
+  # Vuelve a 1.
+
+ARGUMENTO (pregunta de examen):
+  "¿Qué pasa si apagas una instancia del MIG?" El MIG la recrea para mantener el
+  tamaño deseado; el LB deja de enviarle tráfico porque el health check falla.
+  "¿Por qué es crítico el health check?" Porque el LB SOLO envía tráfico a
+  instancias que responden; si falla, marca unhealthy y deja de balancear.
+
+================================================================================
+ PARTE B — CORREO CON AXIGEN
+================================================================================
+
+--------------------------------------------------------------------------------
+ B7 — Contenedor Axigen y cuenta de Ana
+--------------------------------------------------------------------------------
+REQUISITO: Docker funcionando (ver B09). Usamos la VM docker-ga110 o una nueva.
+
+  docker pull axigen/axigen:latest
+  docker run -d --name mailserver-ga110 \
+    -p 25:25 -p 443:443 -p 9000:9000 \
+    -v axigen-data:/var/opt/axigen \
+    axigen/axigen:latest
+  docker ps | grep mailserver-ga110
+  docker logs mailserver-ga110 | tail -30
+
+CONFIGURAR VIA WEB (https://IP:9000):
+  Usuario admin, contraseña por defecto "admin" → cambiarla.
+  Dominio: ga110.local. Cuenta: ana@ga110.local con contraseña.
+  Webmail: https://IP:443 (Axigen incluye webmail).
+
+VERIFICACIÓN SMTP:
+  telnet <IP> 25     # 220 ... ESMTP Axigen
+  (o) nc -zv <IP> 25
+
+  PUERTO 25 BLOQUEADO (pregunta de examen):
+  Muchos proveedores (incluido GCP) bloquean el 25 saliente. Usar 2525 como
+  alternativo y documentarlo: -p 2525:25, abrir tcp:2525 en el firewall.
+
+--------------------------------------------------------------------------------
+ B8 — Imagen en Artifact Registry y despliegue en GKE
+--------------------------------------------------------------------------------
+  docker commit mailserver-ga110 \
+    europe-west1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/mailserver:ga110
+  gcloud auth configure-docker europe-west1-docker.pkg.dev
+  docker push europe-west1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/mailserver:ga110
+
+GKE (reutilizar el clúster de B10 o crear ga110-cluster):
+  gcloud container clusters get-credentials ga110-cluster --zone=$ZONE
+  kubectl create deployment mail-ga110 \
+    --image=europe-west1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/mailserver:ga110
+
+TRAMPA ImagePullBackOff (del enunciado):
+  El clúster está en us-central1 y el repo en europe-west1. GKE puede tirar
+  imágenes de otra región, pero si el repo está en OTRO proyecto, hace falta un
+  imagePullSecret. Aquí es el mismo proyecto; si falla:
+    kubectl describe pod mail-ga110 | grep -A5 Events
+    kubectl get pods              # revisar que el nombre de la imagen es exacto
+  Para repo en otro proyecto:
+    kubectl create secret docker-registry ar-ga110 \
+      --docker-server=europe-west1-docker.pkg.dev \
+      --docker-username=oauth2accesstoken \
+      --docker-password=$(gcloud auth print-access-token)
+    kubectl patch serviceaccount default -p '{"imagePullSecrets":[{"name":"ar-ga110"}]}'
+
+--------------------------------------------------------------------------------
+ B9 — Exponer 25/443/9000 por balanceador
+--------------------------------------------------------------------------------
+  cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Service
+metadata:
+  name: mail-ga110
+spec:
+  type: LoadBalancer
+  selector:
+    app: mail-ga110
+  ports:
+  - {name: smtp,       port: 25,   targetPort: 25,   protocol: TCP}
+  - {name: webmail,    port: 443,  targetPort: 443,  protocol: TCP}
+  - {name: admin,      port: 9000, targetPort: 9000, protocol: TCP}
+EOF
+
+  kubectl get svc mail-ga110 -w      # esperar EXTERNAL-IP
+
+ABRIR EN GCP (si el Service LB no basta):
+  cd ~/ARSO/LockIn
+  ./abrir_puerto.sh allow-mail-ga110 tcp:25,443,9000 mail-ga110
+
+VERIFICACIÓN:
+  IP_MAIL=$(kubectl get svc mail-ga110 -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+  nc -zv $IP_MAIL 25 && nc -zv $IP_MAIL 443 && nc -zv $IP_MAIL 9000
+
+--------------------------------------------------------------------------------
+ B10 — PVC en /var/opt/axigen y persistencia
+--------------------------------------------------------------------------------
+  cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: axigen-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources: {requests: {storage: 10Gi}}
+EOF
+
+  kubectl patch deployment mail-ga110 --type=merge -p='{
+    "spec":{"template":{"spec":{"containers":[
+      {"name":"mailserver","volumeMounts":[{"name":"data","mountPath":"/var/opt/axigen"}]}
+    ],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"axigen-data"}}]}}}}'
+
+PRUEBA DE PERSISTENCIA:
+  1. Enviar un correo a ana@ga110.local (o crear una cuenta desde el admin).
+  2. kubectl delete pod -l app=mail-ga110   → el deployment lo recrea.
+  3. Entrar al webmail y comprobar que el correo sigue ahí.
+
+ARGUMENTO (pregunta de examen):
+  "¿Cómo demuestras persistencia en el correo?" PVC montado, envías correo,
+  reinicias el pod y vuelves a leer el buzón. Sin PVC, Axigen pierde /var/opt/
+  axigen y con él todos los buzones.
+
+================================================================================
+ PARTE C — LDAP CON phpLDAPadmin
+================================================================================
+
+--------------------------------------------------------------------------------
+ C11 — osixia/openldap
+--------------------------------------------------------------------------------
+  kubectl create deployment ldap-ga110 --image=osixia/openldap:1.5.0
+
+VARIABLES DE ENTORNO (editar el deployment):
+  LDAP_ORGANISATION=CloudAdmins
+  LDAP_DOMAIN=prueba.org
+  LDAP_ADMIN_PASSWORD=Admin
+  LDAP_TLS=false        (en el lab; si no, hay que generar certificados)
+
+  kubectl set env deployment/ldap-ga110 \
+    LDAP_ORGANISATION=CloudAdmins LDAP_DOMAIN=prueba.org \
+    LDAP_ADMIN_PASSWORD=Admin LDAP_TLS=false
+
+VERIFICACIÓN DNS INTERNO (pregunta de examen):
+  phpLDAPadmin y openldap se comunican por el NOMBRE DEL SERVICE de Kubernetes
+  (DNS interno) en el puerto 389: ldap://ldap-ga110:389
+
+--------------------------------------------------------------------------------
+ C12 — phpldapadmin exponiendo 443
+--------------------------------------------------------------------------------
+  kubectl create deployment phpldapadmin-ga110 --image=osixia/phpldapadmin:0.9.0
+  kubectl set env deployment/phpldapadmin-ga110 \
+    PHPLDAPADMIN_LDAP_HOSTS=ldap-ga110 \
+    PHPLDAPADMIN_HTTPS=true
+
+  kubectl expose deployment phpldapadmin-ga110 \
+    --type=LoadBalancer --port=443 --target-port=443 --name=ldapweb-ga110
+
+  IP_LDAPWEB=$(kubectl get svc ldapweb-ga110 -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+  curl -k -I https://$IP_LDAPWEB     # 200 / 302 al login
+
+LOGIN: usuario "cn=admin,dc=prueba,dc=org", contraseña "Admin".
+TRAMPA: si el DN está mal (cn=admin,dc=prueba,dc=org vs dc=prueba,dc=org),
+el login falla aunque la contraseña sea correcta.
+
+--------------------------------------------------------------------------------
+ C13 — Usuarios Ana, Pepe, María
+--------------------------------------------------------------------------------
+VÍA phpldapadmin:
+  Crear entrada → Generic: Posix Group →nombre usuarios→ para cada uno crear
+  "Generic: User Account":
+    Ana   uid=ana   cn=Ana   surname=Ana   password=...
+    Pepe  uid=pepe  ...
+    María uid=maria ...
+
+VÍA TERMINAL (más rápido y verificable):
+  kubectl exec -it deploy/ldap-ga110 -- bash
+  cat > /tmp/usuarios.ldif <<'EOF'
+dn: uid=ana,ou=users,dc=prueba,dc=org
+objectClass: inetOrgPerson
+uid: ana
+cn: Ana
+sn: Ana
+userPassword: ana123
+---
+dn: uid=pepe,ou=users,dc=prueba,dc=org
+...
+EOF
+  (separar cada bloque con línea vacía; ldapadd -f /tmp/usuarios.ldif)
+
+COMPROBAR AUTENTICACIÓN:
+  ldapsearch -x -H ldap://$IP_LDAP -b "dc=prueba,dc=org" \
+    -D "cn=admin,dc=prueba,dc=org" -w Admin "(objectClass=inetOrgPerson)" | grep uid
+  # uid: ana, pepe, maria
+
+  ldapsearch -x -H ldap://$IP_LDAP -b "dc=prueba,dc=org" \
+    -D "uid=ana,dc=prueba,dc=org" -w ana123 "(uid=ana)"
+  # devuelve la entrada de Ana → autenticación correcta
+
+  ldapsearch ... -D "uid=inexistente,dc=prueba,dc=org" -w cualquiera ...
+  # ldap_bind: Invalid credentials (49) → rechazo demostrado
+
+--------------------------------------------------------------------------------
+ C14 — PVC en /var/lib/ldap y /etc/ldap/slapd.d
+--------------------------------------------------------------------------------
+  cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ldap-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources: {requests: {storage: 5Gi}}
+EOF
+
+  kubectl patch deployment ldap-ga110 --type=merge -p='{
+    "spec":{"template":{"spec":{"containers":[
+      {"name":"openldap","volumeMounts":[
+        {"name":"data","mountPath":"/var/lib/ldap"},
+        {"name":"conf","mountPath":"/etc/ldap/slapd.d"}]}
+    ],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"ldap-data"}},
+                 {"name":"conf","persistentVolumeClaim":{"claimName":"ldap-data"}}]}}}}'
+
+PRUEBA:
+  Borrar el pod de ldap-ga110, esperar a que vuelva, repetir ldapsearch:
+  los usuarios Ana/Pepe/María siguen ahí.
+
+TRAMPA: montar DOS veces el mismo PVC en distintos mountPath dentro del mismo
+pod puede dar conflictos según el driver. Si falla, crear dos PVC (ldap-data y
+ldap-conf). En el vídeo se explica que las dos rutas son las que contienen la BD
+y la configuración de slapd.
+
+================================================================================
+ PARTE D — AUDITORÍA Y DMZ
+================================================================================
+
+--------------------------------------------------------------------------------
+ D15 — nmap desde dentro y desde fuera
+--------------------------------------------------------------------------------
+DESDE TU MÁQUINA (fuera):
+  sudo apt install -y nmap
+  nmap -sT $IP_LB                 # TCP connect scan sobre la IP pública del LB
+  nmap -sU $IP_LB                 # UDP scan (más lento)
+  nmap -sT <IP_PRIVADA_DE_LA_VM>  # solo si estás dentro de la VPC
+
+DESDE DENTRO DE UNA VM:
+  gcloud compute ssh servidorweb-ga110 --zone=$ZONE --command='
+    sudo apt install -y nmap
+    nmap -sT 10.0.0.0/24
+    nmap -sU 10.0.0.1'
+
+QUÉ DEMOSTRAR:
+  - Desde fuera SOLO deben verse los puertos publicados (80 en el LB, 443/9000
+    en los Services, 25 SMTP).
+  - Desde dentro se ven más servicios (SSH 22, puertos de nodos 30000-32767).
+  - -sT completa el three-way handshake; -sU envía UDP (no confirma con handshake,
+    por eso marca many closed|open|filtered).
+
+--------------------------------------------------------------------------------
+ D16 — DMZ con reglas de firewall
+--------------------------------------------------------------------------------
+TOPOLOGÍA (heredada de B06/B07):
+  net-$LOGIN   = 10.0.0.0/24  (externa / front)
+  net2-$LOGIN  = 192.168.2.0/24 (DMZ, solo HTTP)
+  net3-$LOGIN  = 10.0.3.0/24 (interna, salida HTTP/HTTPS)
+
+REGLAS EN GCP (borde):
+  # Solo HTTP desde fuera hacia net2
+  gcloud compute firewall-rules create dmz-http-in \
+    --network=net2-ga110 --direction=INGRESS --action=ALLOW \
+    --rules=tcp:80 --source-ranges=0.0.0.0/0 --target-tags=dmz --quiet
+
+  # Bloquear net2 -> net3 (regla de prioridad BAJA = número alto, se evalúa
+  # después de los allow; en GCP un DENY de Prioridad 1000 gana a un ALLOW 65535)
+  gcloud compute firewall-rules create dmz-deny-net3 \
+    --network=net2-ga110 --direction=EGRESS --action=DENY \
+    --rules=all --destination-ranges=10.0.3.0/24 \
+    --target-tags=dmz --priority=1000 --quiet
+
+  # Salida HTTP/HTTPS desde net3
+  gcloud compute firewall-rules create dmz-http-out \
+    --network=net-ga110 --direction=EGRESS --action=ALLOW \
+    --rules=tcp:80,tcp:443 --destination-ranges=0.0.0.0/0 \
+    --source-ranges=10.0.3.0/24 --priority=1000 --quiet
+
+PRUEBAS:
+  Desde una VM de net2: curl http://<servidor-en-net3>   → falla (bloqueado)
+  Desde una VM de net3: curl https://google.com          → OK
+  Desde fuera:          curl http://<IP_DE_LA_VM_EN_NET2> → OK (página Apache)
+
+ARGUMENTO (pregunta de examen):
+  "¿Diferencia entre abrir un puerto en GCP y en Mikrotik?" GCP filtra en el
+  borde de la VPC (firewall distribuido); Mikrotik filtra Y hace NAT entre redes
+  internas. Se complementan, no se sustituyen.
+
+================================================================================
+ VERIFICACIÓN FINAL (evaluador)
+================================================================================
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh todo
+
+ESPERADO: MIG 1-5 instancias, LB con IP global y 200, escalado con ab, correo
+con banner SMTP y persistente, LDAP con Ana/Pepe/María y persistente,
+phpLDAPadmin por 443, nmap documentado y reglas DMZ presentes.
+
+================================================================================
+ LIMPIEZA TOTAL (ORDEN CRÍTICO — NO dejar nada facturando)
+================================================================================
+  # 1) Load balancer (borrar de delante hacia atrás)
+  gcloud compute forwarding-rules delete web-frontend --global --quiet
+  gcloud compute target-http-proxies delete web-proxy --quiet
+  gcloud compute url-maps delete web-map --quiet
+  gcloud compute backend-services delete web-backend --global --quiet
+  gcloud compute health-checks delete webcheck --quiet
+
+  # 2) MIG antes que la plantilla; la plantilla es REGIONAL
+  gcloud compute instance-groups managed delete clusterweb-ga110 --zone=$ZONE --quiet
+  gcloud compute instance-templates delete plantilla-web-ga110 --region=$REGION --quiet
+  gcloud compute images delete img-servidorweb-ga110 --quiet
+  gcloud compute instances delete servidorweb-ga110 --zone=$ZONE --quiet
+
+  # 3) Kubernetes: primero los PVC (los discos sobreviven), luego el clúster
+  kubectl delete pvc --all
+  kubectl delete deployment,svc --all
+  gcloud container clusters delete ga110-cluster --zone=$ZONE --quiet
+
+  # 4) Artifact Registry y firewall
+  gcloud artifacts repositories delete helloapp-ga110 --location=europe-west1 --quiet
+  gcloud compute firewall-rules delete dmz-http-in dmz-deny-net3 dmz-http-out \
+    allow-http-b12-ga110 allow-mail-ga110 --quiet 2>/dev/null || true
+
+  # 5) Verificación final de coste 0
+  cd ~/ARSO/Estudio && ./scripts/inventario.sh
+  # -> 0 VMs, 0 discos, 0 snapshots, 0 imágenes, 0 IPs, "Sin avisos evidentes"
+
+TRAMPAS DE LIMPIEZA:
+  - Health check en uso: no se puede borrar antes que el backend/MIG.
+  - instance-templates delete necesita --region (no --global) si es regional.
+  - Borrar el clúster GKE NO borra siempre los discos de los PVC: revisar
+    gcloud compute disks list y borrar los pvc-* huérfanos (facturan).
+  - Una IP estática reservada sin VM sigue facturando: gcloud compute addresses list.
+
+================================================================================
+ PREGUNTAS DE EXAMEN (respuesta corta)
+================================================================================
+P1. ¿Qué pasa si apagas una instancia del MIG? El MIG la recrea; el LB deja de
+    enviarle tráfico porque falla el health check.
+P2. ¿Por qué es crítico el health check? El LB solo balancea a instancias sanas.
+P3. ¿Cómo demuestras persistencia del correo? PVC en /var/opt/axigen, enviar,
+    reiniciar pod y releer.
+P4. ¿Cómo se comunican phpLDAPadmin y openldap? Por el DNS interno del Service
+    (ldap-ga110:389).
+P5. ¿Por qué el puerto 25 puede no funcionar? Lo bloquean los proveedores; usar
+    2525 y documentarlo.
+P6. ¿GCP vs Mikrotik? GCP filtra en el borde; Mikrotik filtra y hace NAT interno.
+P7. ¿Borrar el servicio Cloud Run pierde el blog? La imagen sigue en AR; el
+    contenido depende de la BD (persistente → se conserva).
+
+================================================================================
+ TRAMPAS RECAPITULADAS
+================================================================================
+- Plantilla regional → borrar con --region, no --global.
+- 502 inicial en el LB → esperar a que el health check marque sana la instancia.
+- Autoscaler tarda ~5 min en bajar; no concluir prematuramente.
+- Puerto 25 bloqueado → alternativo 2525.
+- DN LDAP correcto: cn=admin,dc=prueba,dc=org.
+- Axigen sin PVC pierde los buzones al reiniciar.
+- Discos PVC huérfanos tras borrar GKE → borrarlos a mano (coste).

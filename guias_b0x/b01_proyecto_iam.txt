@@ -1,0 +1,261 @@
+================================================================================
+ B01 — PROYECTO, FACTURACIÓN E IAM
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B01_Proyecto_IAM.md
+ Tiempo: 45 min | Coste: 0 € | Evaluador: ./Evaluador/evaluar.sh proyecto
+================================================================================
+
+OBJETIVO
+--------
+Dejar un proyecto GCP nuevo, con facturación enlazada, IAM correcto y APIs
+listas para que el evaluador (script del profesor) encuentre todo en verde.
+
+ENUNCIADO (apartados)
+---------------------
+1. Crear el proyecto `arso-lab-$LOGIN`.
+2. Adjuntar la cuenta de facturación.
+3. Añadir al profesor ($PROFESOR) como Owner.
+4. Habilitar las APIs de Compute, Artifact Registry, Cloud Run, GKE y Storage.
+5. Crear un presupuesto de 10 € con alertas al 50 %, 90 % y 100 %.
+6. Comprobar cuotas de CPU, instancias, discos e IPs de la región.
+7. Dejar constancia en `entorno.env` con proyecto, región, zona y facturación.
+
+ESTADO REAL DEL LAB (ya hecho, NO repetir)
+------------------------------------------
+- Proyecto: arso-lab-ga110-2 (el -2 porque el anterior ya existió).
+- Facturación: 01CC01-5750A5-8611A1 (Free Trial, EUR, open:true) enlazada.
+- Profesor simulado gauteri040104@gmail.com ya es Owner (hecho por consola).
+- APIs se habilitan POR BLOQUE, no preventivamente (decisión del lab).
+- Presupuesto: se abandonó como opcional (BILLING_ACCOUNT= vacío en perfil.env).
+Para el examen: si piden repetir, hazlo desde consola siguiendo los pasos de abajo.
+
+--------------------------------------------------------------------------------
+ PASO 0 — Verificar identidad y configuración (OBLIGATORIO)
+--------------------------------------------------------------------------------
+DESDE TERMINAL (tu máquina o Cloud Shell):
+  gcloud config configurations activate lab
+  gcloud config list
+  gcloud auth list
+
+ESPERADO:
+  account  = gauteri0304@gmail.com
+  project  = arso-lab-ga110-2
+  region   = us-central1
+  zone     = us-central1-a
+
+POR QUÉ: el error más caro es crear recursos en la cuenta/proyecto equivocado
+(perfil default = ga110@inlumine.ual.es / stunning-hull-435611-a1). Nunca usar default.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Crear el proyecto
+--------------------------------------------------------------------------------
+CONSOLA WEB (recomendado):
+  1. Ir a https://console.cloud.google.com
+  2. Selector de proyectos (arriba) > "Proyecto nuevo".
+  3. Nombre: arso-lab-ga110 (o el que pida el enunciado).
+  4. ID de proyecto: arso-lab-ga110 (minúsculas, números, guiones; 6-30 chars).
+  5. Sin organización (o la del lab). Crear.
+
+TERMINAL (equivalente):
+  gcloud projects create arso-lab-ga110 --name="arso-lab-ga110"
+  gcloud config set project arso-lab-ga110
+
+ARGUMENTO:
+  - El ID es global y permanente: no admite mayúsculas ni guiones bajos.
+  - Si "already exists", usar sufijo -2 (como hicimos: arso-lab-ga110-2).
+  - Comprobar lifecycleState ACTIVE antes de seguir.
+
+VERIFICACIÓN:
+  gcloud projects describe arso-lab-ga110-2 --format="value(lifecycleState)"
+  # -> ACTIVE
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Adjuntar facturación
+--------------------------------------------------------------------------------
+CONSOLA WEB (como lo hizo el usuario en el lab, forma preferida):
+  1. Menú ☰ > Facturación.
+  2. "Vincular una cuenta de facturación".
+  3. Seleccionar la cuenta 01CC01-5750A5-8611A1 (Free Trial).
+  4. Confirmar.
+
+TERMINAL (solo referencia; en el lab se hizo manual):
+  gcloud billing accounts list
+  # NAME  ACCOUNT_ID            OPEN  MASTER_ACCOUNT_ID
+  # ...   01CC01-5750A5-8611A1  True
+
+  gcloud billing projects link arso-lab-ga110-2 \
+    --billing-account=01CC01-5750A5-8611A1
+
+  gcloud billing projects describe arso-lab-ga110-2
+
+ARGUMENTO:
+  - Sin facturación enlazada, las APIs de cómputo no se habilitan y las VMs no
+    arrancan. El evaluador comprueba `billingEnabled: True`.
+  - La cuenta de facturación es un recurso distinto del proyecto: borrar el
+    proyecto NO borra ni desvincula la cuenta de facturación.
+
+VERIFICACIÓN:
+  gcloud billing projects describe arso-lab-ga110-2
+  # billingAccountName: billingAccounts/01CC01-5750A5-8611A1
+  # billingEnabled: true
+
+TRAMPA:
+  - Si da "permission denied" al enlazar: estás con la cuenta equivocada
+    (la que no es dueña del bono). Cambia de cuenta con gcloud auth login.
+  - NUNCA usar la cuenta ga110@inlumine.ual.es para facturación del lab.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Añadir al profesor como Owner
+--------------------------------------------------------------------------------
+CONSOLA WEB (forma que usó el usuario, evita el error SOLO_MUST_INVITE_OWNERS):
+  1. Menú ☰ > IAM y administración > IAM.
+  2. "Conceder acceso".
+  3. Principal nuevo: gauteri040104@gmail.com (en examen: jsanjuan@ual.es)
+  4. Rol: Básico > Propietario (roles/owner).
+  5. Guardar.
+
+TERMINAL (equivalente; puede fallar con cuenta personal por política de org):
+  gcloud projects add-iam-policy-binding arso-lab-ga110-2 \
+    --member="user:gauteri040104@gmail.com" \
+    --role="roles/owner"
+
+ARGUMENTO:
+  - Owner incluye control de IAM y recursos; Editor NO puede gestionar permisos.
+  - El profesor necesita Owner para evaluar y, si hiciera falta, borrar recursos.
+  - Owner del proyecto NO da permisos sobre la cuenta de facturación; para ver
+    costes haría falta roles/billing.viewer sobre la cuenta (pregunta de examen).
+  - El error SOLO_MUST_INVITE_OWNERS aparece al intentar dar Owner por API con
+    ciertas cuentas personales; por consola web funciona.
+
+VERIFICACIÓN:
+  gcloud projects get-iam-policy arso-lab-ga110-2 \
+    --flatten="bindings[].members" \
+    --filter="bindings.members:gauteri040104@gmail.com" \
+    --format="table(bindings.role)"
+  # ROLE
+  # roles/owner
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Habilitar APIs
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  APIs y servicios > Biblioteca > buscar y "Habilitar" cada una:
+    - Compute Engine API            (compute.googleapis.com)
+    - Artifact Registry API         (artifactregistry.googleapis.com)
+    - Cloud Run API                 (run.googleapis.com)
+    - Kubernetes Engine API         (container.googleapis.com)
+    - Cloud Storage API             (storage.googleapis.com)
+
+TERMINAL:
+  gcloud services enable compute.googleapis.com \
+    artifactregistry.googleapis.com run.googleapis.com \
+    container.googleapis.com storage.googleapis.com \
+    --project=arso-lab-ga110-2
+
+DECISIÓN DEL LAB:
+  En nuestro lab se habilitan POR BLOQUE, no todas de golpe al inicio.
+  Razón: no gastamos cuota ni generamos ruido antes de necesitarlo.
+  Para B01-B05 solo hace falta Compute Engine; GKE/Run/AR se habilitan en B10/B11.
+
+VERIFICACIÓN:
+  gcloud services list --enabled --project=arso-lab-ga110-2 \
+    --format="value(config.name)" | sort
+
+TRAMPA:
+  Si un comando falla con SERVICE_DISABLED, el propio error trae el enlace
+  para habilitarla. No es un fallo de permisos, es que falta la API.
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Presupuesto de 10 € con alertas 50/90/100 %
+--------------------------------------------------------------------------------
+CONSOLA WEB (los presupuestos no se crean bien por gcloud en cuentas personales):
+  1. Menú ☰ > Facturación > Presupuestos y alertas.
+  2. "Crear presupuesto".
+  3. Nombre: presupuesto-arso-ga110.
+  4. Alcance: proyecto arso-lab-ga110-2.
+  5. Importe: 10 EUR (tipo especificado).
+  6. Umbrales: 50% (real), 90% (real), 100% (real). Opcional 100% (previsto).
+  7. Acciones: enviar correo a los administradores de facturación.
+  8. Finalizar.
+
+ARGUMENTO:
+  - El presupuesto NO corta el gasto: solo avisa. Para no gastar, hay que borrar
+    recursos (kill-switch) y vigilar el inventario.
+  - En nuestro lab se decidió dejarlo opcional (BILLING_ACCOUNT vacío) porque la
+    cuenta es personal y el control real lo damos con inventario.sh + borrado.
+
+VERIFICACIÓN:
+  Consola > Facturación > Presupuestos: debe aparecer con los 3 umbrales.
+  (Por gcloud: gcloud billing budgets list --billing-account=01CC01-5750A5-8611A1
+   solo funciona si la cuenta tiene permisos de billing.budgets.list.)
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Comprobar cuotas de la región
+--------------------------------------------------------------------------------
+TERMINAL:
+  gcloud compute regions describe us-central1 \
+    --format="table(quotas.metric,quotas.limit,quotas.usage)" \
+    --project=arso-lab-ga110-2 | grep -E "CPUS|INSTANCES|DISKS_TOTAL_GB|IN_USE_ADDRESSES|SSD_TOTAL_GB"
+
+CONSOLA WEB:
+  IAM y administración > Cuotas > filtrar por región us-central1 y servicio Compute.
+
+ARGUMENTO:
+  - Si la cuota de CPUs o IPs está al límite, la creación de VMs falla con
+    QUOTA_EXCEEDED. Mejor detectarlo antes de empezar B02.
+  - Para el lab basta con: unas pocas CPUs, <10 discos, <5 IPs en uso.
+
+VERIFICACIÓN:
+  Debe haber margen suficiente (CPUS disponibles >= 4, discos >= 10, IPs >= 2).
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Dejar constancia en entorno.env
+--------------------------------------------------------------------------------
+TERMINAL (en la carpeta de trabajo):
+  cat > ~/ARSO/Estudio/Evaluador/perfil.env <<'EOF'
+  # ... (ya existe en nuestro lab)
+  EOF
+
+Contenido mínimo esperado:
+  PROJECT=arso-lab-ga110-2
+  REGION=us-central1
+  ZONE=us-central1-a
+  BILLING_ACCOUNT=01CC01-5750A5-8611A1
+  LOGIN=ga110
+
+VERIFICACIÓN:
+  cat ~/ARSO/Estudio/Evaluador/perfil.env
+  gcloud config list    # debe coincidir
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio
+  ./Evaluador/evaluar.sh proyecto
+
+ESPERADO: checks de proyecto activo, facturación, profesor owner y APIs en PASS.
+El presupuesto puede salir WARN si no se creó (aceptable en nuestro lab).
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+NO borrar el proyecto: es la base de B02-B12.
+Si se repite el ejercicio desde cero:
+  gcloud projects delete arso-lab-ga110-ANTERIOR   # pide confirmación
+  # La cuenta de facturación NO se borra; queda sin proyectos enlazados.
+
+--------------------------------------------------------------------------------
+ PREGUNTAS DE EXAMEN (con respuesta corta)
+--------------------------------------------------------------------------------
+P1. ¿Diferencia entre roles/owner y roles/editor?
+R: Owner gestiona IAM y facturación del proyecto; Editor crea recursos pero no
+   gestiona permisos. El profesor necesita Owner para evaluar.
+
+P2. ¿Owner del proyecto puede ver la facturación?
+R: No necesariamente. Ver costes requiere roles/billing.viewer sobre la CUENTA
+   de facturación, que es un recurso distinto del proyecto.
+
+P3. ¿Qué pasa si no habilitas una API?
+R: El comando falla con SERVICE_DISABLED y un enlace para habilitarla.
+
+P4. ¿Borrar el proyecto elimina la facturación?
+R: No. Elimina los recursos del proyecto; la cuenta de facturación sigue existiendo.

@@ -1,0 +1,231 @@
+================================================================================
+ B08 — SERVICIOS WEB, TLS Y PROXY
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B08_Servicios_Web.md
+ Tiempo: 90 min | Coste: ~0,10 € | Evaluador: ./Evaluador/evaluar.sh servicios
+================================================================================
+
+OBJETIVO
+--------
+LAMP funcionando, HTTPS autofirmado, dos vhosts y proxy inverso enrutando por Host
+y por ruta. Persistencia de /etc/hosts frente a cloud-init.
+
+ENUNCIADO (apartados)
+---------------------
+1. Instalar Apache, PHP y MariaDB en servidor-$LOGIN.
+2. Publicar index.html y phpinfo.php; comprobar por IP pública.
+3. Certificado autofirmado y servir por HTTPS.
+4. Dos vhosts central.ejemplo.com y sucursal.ejemplo.com con contenido distinto.
+5. Proxy inverso (nginx-proxy o Apache) que enrute por Host y por /central y /sucursal.
+6. /etc/hosts sobreviva a reinicios (cloud-init).
+7. Demostrar con curl -H "Host: ..." y curl http://IP/central.
+
+VARIABLES
+---------
+  LOGIN=ga110  VM=servidor-ga110  ZONE=us-central1-a
+
+--------------------------------------------------------------------------------
+ PASO 0 — Escenario y puertos
+--------------------------------------------------------------------------------
+  cd ~/ARSO/LockIn
+  ./crear_debian_apache.sh servidor-ga110 us-central1-a
+  ./abrir_puerto.sh allow-http-ga110  tcp:80  http-server
+  ./abrir_puerto.sh allow-https-ga110 tcp:443 http-server
+
+  IP=$(./ip_maquina.sh servidor-ga110 us-central1-a | awk '/externa/{print $2}')
+
+CONCEPTO:
+  crear_debian_apache.sh ya instala Apache por startup-script y crea la regla
+  allow-http. Añadimos 443 para TLS. Si no usas el script, hazlo a mano.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — LAMP
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo apt update
+  sudo apt install -y apache2 mariadb-server php php-mysql libapache2-mod-php
+  sudo systemctl enable --now apache2 mariadb
+  sudo mysql_secure_installation    # en producción; en el lab se puede saltar
+
+  sudo ss -tlnp | grep -E ':80|:443'
+  # Apache DEBE escuchar en 0.0.0.0:80, no solo en 127.0.0.1:80
+
+TRAMPA:
+  Si Apache escucha en 127.0.0.1:80, el firewall está bien pero `curl` desde
+  fuera falla. Revisar /etc/apache2/ports.conf antes de tocar el firewall.
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — index.html y phpinfo.php
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  echo '<h1>servidor-ga110 — B08</h1>' | sudo tee /var/www/html/index.html
+  echo '<?php phpinfo(); ?>' | sudo tee /var/www/html/phpinfo.php
+  sudo systemctl reload apache2
+
+DESDE TU MÁQUINA:
+  curl -I http://$IP
+  # HTTP/1.1 200 OK
+  curl -s http://$IP/phpinfo.php | grep -m1 "PHP Version"
+  # <h1 class="title">PHP Version 8.x</h1>
+
+SI phpinfo.php SE DESCARGA en vez de ejecutarse:
+  Falta libapache2-mod-php: sudo apt install -y libapache2-mod-php && sudo systemctl reload apache2
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — HTTPS con certificado autofirmado
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo mkdir -p /etc/ssl/ga110
+  sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+    -keyout /etc/ssl/ga110/ga110.key \
+    -out /etc/ssl/ga110/ga110.crt \
+    -subj "/C=ES/ST=Almeria/L=Almeria/O=UAL/OU=ARSO/CN=ejemplo.com"
+
+  sudo a2enmod ssl
+  sudo cat > /etc/apache2/sites-available/default-ssl.conf <<'EOF'
+<VirtualHost *:443>
+    ServerName ejemplo.com
+    DocumentRoot /var/www/html
+    SSLEngine on
+    SSLCertificateFile /etc/ssl/ga110/ga110.crt
+    SSLCertificateKeyFile /etc/ssl/ga110/ga110.key
+</VirtualHost>
+EOF
+  sudo a2ensite default-ssl
+  sudo systemctl reload apache2
+
+PRUEBA:
+  curl -k -I https://$IP
+  # HTTP/1.1 200 OK  (-k ignora el certificado autofirmado)
+
+AUTOFIRMADO vs LET'S ENCRYPT:
+  Autofirmado: nadie lo valida, el navegador avisa; vale para el lab.
+  Let's Encrypt: requiere dominio público y validación HTTP-01/DNS-01.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Vhosts central y sucursal
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo mkdir -p /var/www/central /var/www/sucursal
+  echo '<h1>Central ga110</h1>'   | sudo tee /var/www/central/index.html
+  echo '<h1>Sucursal ga110</h1>' | sudo tee /var/www/sucursal/index.html
+
+  sudo cat > /etc/apache2/sites-available/central.conf <<'EOF'
+<VirtualHost *:80>
+    ServerName central.ejemplo.com
+    DocumentRoot /var/www/central
+</VirtualHost>
+EOF
+  sudo cat > /etc/apache2/sites-available/sucursal.conf <<'EOF'
+<VirtualHost *:80>
+    ServerName sucursal.ejemplo.com
+    DocumentRoot /var/www/sucursal
+</VirtualHost>
+EOF
+  sudo a2ensite central.conf sucursal.conf
+  sudo systemctl reload apache2
+
+PRUEBA POR Host:
+  curl -H "Host: central.ejemplo.com" http://$IP   # <h1>Central ga110</h1>
+  curl -H "Host: sucursal.ejemplo.com" http://$IP  # <h1>Sucursal ga110</h1>
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Proxy inverso por Host y por ruta
+--------------------------------------------------------------------------------
+El enunciado permite nginx-proxy (Docker) o Apache con mod_proxy. Usamos Apache
+para no añadir contenedores:
+
+DENTRO DE LA VM:
+  sudo a2enmod proxy proxy_http
+  sudo cat > /etc/apache2/sites-available/proxy-ga110.conf <<'EOF'
+<VirtualHost *:80>
+    ServerName proxy.ejemplo.com
+
+    ProxyPreserveHost On
+
+    <Location /central>
+        ProxyPass http://127.0.0.1:80/
+        ProxyPassReverse http://127.0.0.1:80/
+        Header set Host "central.ejemplo.com"
+    </Location>
+
+    <Location /sucursal>
+        ProxyPass http://127.0.0.1:80/
+        ProxyPassReverse http://127.0.0.1:80/
+    </Location>
+</VirtualHost>
+EOF
+  sudo a2ensite proxy-ga110.conf
+  sudo systemctl reload apache2
+
+PRUEBAS:
+  curl http://$IP/central
+  curl http://$IP/sucursal
+
+VARIANTE CON nginx-proxy (si el profesor la pide):
+  docker run -d -p 80:80 --name nginx-proxy -v /var/run/docker.sock:/tmp/docker.sock:ro jwilder/nginx-proxy
+  docker run -d -e VIRTUAL_HOST=central.ejemplo.com --name central nginx
+  docker run -d -e VIRTUAL_HOST=sucursal.ejemplo.com --name sucursal nginx
+
+ARGUMENTO (pregunta de examen):
+  VIRTUAL_HOST hace que nginx-proxy genere automáticamente el enrutado por nombre
+  de host. Pero NO enruta por RUTA: para /central hace falta un `location` con
+  proxy_pass. Es la diferencia clave entre Host y path.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — /etc/hosts persistente (trampa de cloud-init)
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  echo '127.0.0.1 central.ejemplo.com sucursal.ejemplo.com' | sudo tee -a /etc/hosts
+
+  # Pero GCP/cloud-init REESCRIBE /etc/hosts en cada arranque. Hay que editar
+  # la PLANTILLA:
+  sudo nano /etc/cloud/templates/hosts.debian.tmpl
+  # Añadir al final:
+  # 127.0.0.1 central.ejemplo.com sucursal.ejemplo.com
+
+  sudo grep -n ejemplo /etc/cloud/templates/hosts.debian.tmpl
+
+VERIFICACIÓN TRAS REINICIO:
+  gcloud compute instances reset servidor-ga110 --zone=us-central1-a
+  grep ejemplo /etc/hosts      # sigue ahí
+
+TRAMPA REAL DEL LAB:
+  En prácticas anteriores /etc/hosts se reescribía y parecía que "no funcionaba
+  el proxy". La causa era cloud-init, no Apache. Siempre la plantilla.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Demostración final
+--------------------------------------------------------------------------------
+  curl -I http://$IP                                  # 200
+  curl -k -I https://$IP                               # 200
+  curl -H "Host: central.ejemplo.com" http://$IP       # Central
+  curl -s http://$IP/central                            # Central
+  curl -s http://$IP/central                            # Sucursal (según config)
+  sudo systemctl is-active apache2                      # active
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh servicios
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+DENTRO DE LA VM (si usaste Docker):
+  sudo docker compose down 2>/dev/null || true
+
+DESDE TU MÁQUINA:
+  cd ~/ARSO/LockIn
+  ./borrar_maquina.sh servidor-ga110 us-central1-a -y
+  ./cerrar_puerto.sh allow-http-ga110 -y
+  ./cerrar_puerto.sh allow-https-ga110 -y
+  ./resumen_proyecto.sh
+
+--------------------------------------------------------------------------------
+ PREGUNTAS DE EXAMEN (respuesta corta)
+--------------------------------------------------------------------------------
+P1. VIRTUAL_HOST -> genera config de proxy por nombre de host automáticamente.
+P2. ¿Por qué /central no funciona con VIRTUAL_HOST? Porque enruta por Host, no por ruta.
+P3. Autofirmado vs Let's Encrypt: CA vs dominio público y validación.
+P4. ¿Por qué vuelve /etc/hosts? cloud-init lo reescribe; editar su plantilla.
+P5. ¿Por qué no responde 443? Falta regla de firewall o Apache escucha en loopback.

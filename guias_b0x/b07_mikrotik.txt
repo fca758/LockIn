@@ -1,0 +1,265 @@
+================================================================================
+ B07 — MIKROTIK ROUTEROS
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B07_Mikrotik.md
+ Tiempo: 2,5 h | Coste: ~0,25 € | Evaluador: ./Evaluador/evaluar.sh red
+================================================================================
+
+OBJETIVO
+--------
+Router propio entre dos redes: IP forwarding, NAT, port-forward, firewall, DHCP
+y QoS. Es la versión "real" de la topología de P4/P5.
+
+ENUNCIADO (apartados)
+---------------------
+1. Importar imagen CHR y crear mikrotik-$LOGIN con 2 interfaces:
+   ether1 en net-$LOGIN (con IP pública), ether2 en net2-$LOGIN (sin IP pública).
+2. Activar IP forwarding en la MV de GCP.
+3. Asignar contraseña a admin; comprobar SSH y WebFig.
+4. ether2 = 192.168.2.1/24 y ruta por defecto a la gateway de GCP.
+5. Masquerade para que servidor-$LOGIN (net2) salga a Internet.
+6. dst-nat del puerto 80 de ether1 a 192.168.2.10:80.
+7. Firewall: established/related, bloquear net2->net3, HTTP/HTTPS desde net3.
+8. DHCP en net2 y cola que limite YouTube a 500 kb/s desde net3.
+9. Exportar configuración (/export y /system backup save) y demostrar persistencia.
+
+VARIABLES
+---------
+  LOGIN=ga110  ZONE=us-central1-a
+  net-ga110 = 10.0.0.0/24   net2-ga110 = 192.168.2.0/24   net3-ga110 (si pide DMZ)
+
+--------------------------------------------------------------------------------
+ PASO 0 — Importar la imagen CHR
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Compute Engine > Imágenes > Importar imagen (o Crear imagen desde bucket
+  GCS donde subiste el .raw/.img de Mikrotik CHR).
+  Nombre: imagen-mikrotik-ga110.
+
+CONCEPTO:
+  RouterOS CHR (Cloud Hosted Router) se descarga de mikrotik.com en formato
+  .img/.raw. La licencia FREE dura 60 días y limita a 1 Mbps por interfaz.
+  Para el examen basta.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Crear la MV con dos interfaces
+--------------------------------------------------------------------------------
+CONSOLA WEB (IMPORTANTE: GCP Solo permite añadir la 2ª NIC al crear la VM):
+  ☰ > Compute Engine > Instancias > Crear:
+    Nombre: mikrotik-ga110
+    Zona: us-central1-a
+    Tipo: e2-small (soporta 2 NIC)
+    Imagen: imagen-mikrotik-ga110
+    Interfaz 1: red net-ga110, subred subnet-a, IP externa efímera
+    "Añadir interfaz de red": Interfaz 2: red net2-ga110, subred subnet2,
+      SIN IP externa, IP interna 192.168.2.1
+    Crear.
+
+TERMINAL (equivalente):
+  gcloud compute instances create mikrotik-ga110 --zone=us-central1-a \
+    --machine-type=e2-small --image=imagen-mikrotik-ga110 \
+    --network-interface=network=net-ga110,subnetwork=subnet-a,address=10.0.0.2 \
+    --network-interface=network=net2-ga110,subnetwork=subnet2,address=192.168.2.1 \
+    --can-ip-forward --quiet
+
+TRAMPA:
+  Poner IP pública a ether2 rompe el aislamiento y el enunciado suele prohibirlo.
+  La única salida a Internet de net2 debe ser el router.
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — IP forwarding (anti-spoofing)
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  Instancias > mikrotik-ga110 > Editar > "Permitir reenvío de IP"
+  (equivale a --can-ip-forward / desactivar antispoofing en OpenStack).
+
+TERMINAL:
+  gcloud compute instances describe mikrotik-ga110 --zone=us-central1-a \
+    --format="value(canIpForward)"   # True
+
+ARGUMENTO:
+  GCP por defecto descarta paquetes cuya IP de origen no coincide con la
+  interfaz (anti-spoofing). Un router que hace NAT necesita reenviar paquetes
+  con origen de otras redes: sin esto, "recibe pero no reenvía".
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Contraseña de admin, SSH y WebFig
+--------------------------------------------------------------------------------
+  Conectar por SSH a la IP pública con usuario admin (contraseña vacía inicial).
+  En RouterOS (CLI):
+    /user set admin password=NuevaContraseñaSegura
+
+  Habilitar servicios:
+    /ip service set www address=0.0.0.0/0
+    /ip service set www-ssl address=0.0.0.0/0 disabled=yes
+    /ip service print
+
+ABRIR PUERTOS EN GCP:
+  cd ~/ARSO/LockIn
+  ./abrir_puerto.sh allow-webfig-ga110 tcp:80 mikrotik     # WebFig HTTP
+  ./abrir_puerto.sh allow-ssh-mikrotik-ga110 tcp:22 mikrotik
+
+CONCEPTO:
+  WebFig no se habilita hasta que admin tenga contraseña (nota del PDF): es una
+  medida de seguridad de RouterOS. Si no abre desde fuera, revisar /ip service
+  (por defecto solo escucha en la subred local).
+
+VERIFICACIÓN:
+  Navegar a http://<IP_PUBLICA_MIKROTIK> y entrar con admin + contraseña.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — IP de ether2 y ruta por defecto
+--------------------------------------------------------------------------------
+CLI RouterOS (dentro del router):
+  /ip address add address=192.168.2.1/24 interface=ether2
+  /ip address print
+
+  # La gateway de GCP es la primera IP del rango: 192.168.2.1 ya es el router,
+  # la ruta por defecto sale por ether1 hacia la gateway de net-ga110 (10.0.0.1):
+  /ip route add dst-address=0.0.0.0/0 gateway=10.0.0.1
+  /ip route print
+
+VERIFICACIÓN:
+  /ping 8.8.8.8   # desde el propio router (por ether1)
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Masquerade (salida a Internet de net2)
+--------------------------------------------------------------------------------
+CLI RouterOS:
+  /ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade
+  /ip firewall nat print
+
+CREAR servidor-$LOGIN EN net2 SIN IP PÚBLICA:
+  gcloud compute instances create servidor-ga110 --zone=us-central1-a \
+    --machine-type=e2-micro --image-family=debian-12 --image-project=debian-cloud \
+    --network=net2-ga110 --subnetwork=subnet2 --no-address --tags=servidor
+
+DENTRO DE servidor-ga110 (ruta por defecto hacia el router):
+  sudo ip route add default via 192.168.2.1
+  echo 'net.ipv4.ip_forward=1' | sudo tee -a /etc/sysctl.conf   # si hace de router
+  curl -s ifconfig.me       # debe devolver la IP pública del Mikrotik
+
+ARGUMENTO:
+  masquerade = srcnat con la IP de salida de ether1 (la pública del router).
+  Sin ella, los paquetes de 192.168.2.x salen con IP privada y Internet los descarta.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Port-forward del Apache (dst-nat)
+--------------------------------------------------------------------------------
+Instalar Apache en servidor-ga110 (IP 192.168.2.10):
+  sudo apt update && sudo apt install -y apache2
+  echo '<h1>servidor-ga110 via Mikrotik</h1>' | sudo tee /var/www/html/index.html
+
+CLI RouterOS:
+  /ip firewall nat add chain=dstnat in-interface=ether1 protocol=tcp dst-port=80 \
+    action=dst-nat to-addresses=192.168.2.10 to-ports=80
+  /ip firewall nat print
+
+ABRIR 80 EN GCP HACIA EL ROUTER:
+  cd ~/ARSO/LockIn && ./abrir_puerto.sh allow-web-router-ga110 tcp:80 mikrotik
+
+PRUEBA DESDE TU MÁQUINA:
+  curl http://<IP_PUBLICA_MIKROTIK>
+  # <h1>servidor-ga110 via Mikrotik</h1>
+
+MASQUERADE vs DST-NAT (pregunta de examen):
+  masquerade (srcnat) = red privada sale a Internet.
+  dst-nat = servicio interno se publica hacia fuera.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Firewall entre redes
+--------------------------------------------------------------------------------
+CLI RouterOS:
+  # 1) Permitir tráfico ya establecido (imprescindible o se cortan las respuestas)
+  /ip firewall filter add chain=forward connection-state=established,related action=accept
+
+  # 2) Bloquear net2 -> net3 (DMZ)
+  /ip firewall filter add chain=forward src-address=192.168.2.0/24 \
+    dst-address=10.0.3.0/24 action=drop
+
+  # 3) Permitir HTTP/HTTPS desde net3 al exterior
+  /ip firewall filter add chain=forward src-address=10.0.3.0/24 \
+    dst-port=80,443 protocol=tcp action=accept
+
+  # 4) Regla general: denegar el resto
+  /ip firewall filter add chain=forward action=drop
+
+  /ip firewall filter print
+
+ARGUMENTO:
+  Mikrotik filtra ENTRE redes internas; el firewall de GCP filtra en el borde
+  de la VPC. No se sustituyen: se complementan.
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — DHCP y QoS
+--------------------------------------------------------------------------------
+DHCP en net2 (para que las MVs reciban IP automáticamente):
+  /ip pool add name=pool-net2 ranges=192.168.2.10-192.168.2.100
+  /ip dhcp-server network add address=192.168.2.0/24 gateway=192.168.2.1 dns-server=8.8.8.8
+  /ip dhcp-server add name=dhcp-net2 interface=ether2 address-pool=pool-net2 disabled=no
+
+QoS: limitar YouTube a 500 kb/s desde net3:
+  /ip firewall layer7-protocol add name=youtube regexp="youtube.com"
+  /queue simple add name=limita-youtube src-address=10.0.3.0/24 \
+    layer7-protocol=youtube max-limit=500k/500k
+  /queue simple print
+
+GOTCHA MTU:
+  GCP recomienda MTU 1460. Si falla `ping -M do -s 1472`, bajar MTU:
+    /interface set ether1 mtu=1460
+    /interface set ether2 mtu=1460
+  Síntoma: páginas grandes no cargan, SSH se cuelga, pero el ping pequeño funciona.
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — Persistencia de la configuración
+--------------------------------------------------------------------------------
+CLI RouterOS:
+  /export file=config-ga110
+  /system backup save name=backup-ga110
+  /file print
+
+DESCARGAR LOS FICHEROS (desde tu máquina):
+  scp admin@<IP_MIKROTIK>:config-ga110.rsc ~/ARSO/LockIn/config-ga110.rsc
+  scp admin@<IP_MIKROTIK>:backup-ga110.backup ~/ARSO/LockIn/
+
+REINICIAR LA MV Y COMPROBAR:
+  gcloud compute instances reset mikrotik-ga110 --zone=us-central1-a
+  # tras arrancar:
+  /ip address print
+  /ip firewall nat print
+  /queue simple print
+
+ARGUMENTO:
+  RouterOS guarda la configuración en flash, pero el /export es el seguro:
+  permite restaurar con `/import file=config-ga110.rsc` si algo se pierde.
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh red
+
+ESPERADO: 2 NICs, canIpForward True, IP en ether1/ether2, ruta activa,
+masquerade, dst-nat 80, salida del servidor, web externa, MTU, config persistente.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  cd ~/ARSO/LockIn
+  ./borrar_maquina.sh mikrotik-ga110 us-central1-a -y
+  ./borrar_maquina.sh servidor-ga110 us-central1-a -y
+  gcloud compute addresses delete ip-mikrotik-ga110 --region=us-central1 --quiet 2>/dev/null || true
+  for r in allow-webfig-ga110 allow-ssh-mikrotik-ga110 allow-web-router-ga110; do
+    ./cerrar_puerto.sh $r -y 2>/dev/null || true
+  done
+  gcloud compute networks subnets delete subnet-a subnet2 --region=us-central1 --quiet 2>/dev/null || true
+  gcloud compute networks delete net-ga110 net2-ga110 --quiet 2>/dev/null || true
+  ./resumen_proyecto.sh
+
+--------------------------------------------------------------------------------
+ TRAMPAS RECAPITULADAS
+--------------------------------------------------------------------------------
+- --can-ip-forward obligatorio o no reenvía nada.
+- La 2ª NIC solo se añade al CREAR la VM (o con cuidado desde consola).
+- WebFig requiere contraseña de admin.
+- MTU 1460: ping -M do -s 1472 falla -> bajar MTU.
+- Guardar /export; si no, tras reboot puede volver a config inicial.
+- Nunca IP pública en ether2.

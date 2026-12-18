@@ -1,0 +1,292 @@
+================================================================================
+ B11 — SERVERLESS Y REGISTRO DE CONTENEDORES
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B11_Serverless.md
+ Tiempo: 90 min | Coste: ~0,15 € | Evaluador: ./Evaluador/evaluar.sh servicios
+================================================================================
+
+OBJETIVO
+--------
+Crear un repositorio en Artifact Registry, subir imágenes, desplegarlas en Cloud
+Run y mantener un blog Ghost con base de datos persistente entre redespliegues.
+
+ENUNCIADO (apartados)
+---------------------
+1. Crear repositorio helloapp-$LOGIN en Artifact Registry (europe-west1).
+2. Descargar hello-app o nginx, etiquetar y subir la imagen.
+3. Desplegar la imagen en Cloud Run con URL pública.
+4. Personalizar Nginx con "Welcome to nginx by $LOGIN!", subir y desplegar otra
+   revisión.
+5. Desplegar Ghost (blogserver-$LOGIN) en Cloud Run con el puerto correcto y crear
+   la cuenta de administración en /ghost.
+6. Conectar Ghost a una BD persistente (Cloud SQL o contenedor con volumen)
+   mediante variables de entorno.
+7. Demostrar que al reiniciar/redeploy conserva el contenido.
+
+VARIABLES
+---------
+  LOGIN=ga110  REGION_AR=europe-west1  REPO=helloapp-ga110
+  HOST=europe-west1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110
+  SERVICIO=blogserver-ga110
+
+APIs NECESARIAS (habilitar por bloque, decisión del lab)
+-------------------------------------------------------
+  gcloud services enable artifactregistry.googleapis.com run.googleapis.com \
+    --project=arso-lab-ga110-2
+CONSOLA: ☰ > APIs y servicios > Biblioteca > "Artifact Registry API" y
+"Cloud Run API" > Habilitar.
+
+--------------------------------------------------------------------------------
+ PASO 0 — Comprobar identidad y Docker local
+--------------------------------------------------------------------------------
+  gcloud config configurations activate lab
+  gcloud config list
+  docker --version
+  gcloud auth list            # gauteri0304@gmail.com
+
+ARGUMENTO: Cloud Run es serverless: no hay VM que gestionar, escala a 0 y solo
+paga por petición. Artifact Registry guarda las imágenes. Ambos están en una
+región DISTINTA del laboratorio (europe-west1, no us-central1) porque el
+enunciado lo pide. Es válido: GCP es global.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Repositorio en Artifact Registry
+--------------------------------------------------------------------------------
+CONSOLA WEB (recomendado):
+  1. ☰ > Artifact Registry > Repositorios > Crear repositorio:
+       Nombre: helloapp-ga110
+       Formato: Docker
+       Modo: Estándar
+       Ubicación: europe-west1 (Europa - Bélgica)
+       Crear.
+
+TERMINAL:
+  gcloud artifacts repositories create helloapp-ga110 \
+    --repository-format=docker \
+    --location=europe-west1 \
+    --project=arso-lab-ga110-2
+
+VERIFICACIÓN:
+  gcloud artifacts repositories list --location=europe-west1 \
+    --format="table(name,format,location)"
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Etiquetar y subir la imagen
+--------------------------------------------------------------------------------
+AUTENTICAR DOCKER CON AR:
+  gcloud auth configure-docker europe-west1-docker.pkg.dev
+
+DESCARGAR Y ETIQUETAR (usamos nginx, más ligero que hello-app):
+  docker pull nginx:latest
+  docker tag nginx:latest $HOST/nginx:ga110
+
+SUBIR:
+  docker push $HOST/nginx:ga110
+
+VERIFICACIÓN:
+  gcloud artifacts docker images list $HOST \
+    --format="table(package,version)"
+
+TRAMPA REAL (del enunciado):
+  El host es "europe-west1-docker.pkg.dev", NO "europe-west1-docker.pkg.dev"
+  escrito como región suelta ni "gcr.io". Si el nombre está mal:
+    denied: Permission denied for "..." → revisa gcloud auth configure-docker
+    y que tu usuario tenga roles/artifactregistry.writer (Owner ya lo incluye).
+
+ARGUMENTO: la referencia completa es
+  <REGION>-docker.pkg.dev/<PROJECT>/<REPO>/<IMAGEN>:<TAG>
+  El TAG $LOGIN (ga110) es lo que comprueba el evaluador.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Desplegar en Cloud Run (URL pública)
+--------------------------------------------------------------------------------
+CONSOLA WEB:
+  ☰ > Cloud Run > Crear servicio:
+    Imagen: europe-west1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/nginx:ga110
+    Región: europe-west1
+    Autenticación: "Permitir invocaciones no autenticadas"
+    Crear.
+
+TERMINAL:
+  gcloud run deploy hellonga-ga110 \
+    --image=$HOST/nginx:ga110 \
+    --region=europe-west1 \
+    --platform=managed \
+    --allow-unauthenticated \
+    --port=80 \
+    --project=arso-lab-ga110-2
+
+  URL=$(gcloud run services describe hellonga-ga110 --region=europe-west1 \
+        --format='value(status.url)')
+  curl -I $URL                 # HTTP/2 200 (página nginx por defecto)
+
+TRAMPA CRÍTICA: Cloud Run inyecta la variable $PORT (por defecto 8080) y espera
+que el contenedor ESCUCHE ahí. La imagen nginx oficial escucha en 80, por eso
+se pasa --port=80. Si no, falla:
+  Container failed to start. Failed to start and then listen on the port defined
+  by the PORT environment variable.
+Arreglo: --port=80 o construir una imagen que escuche en $PORT.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Personalizar Nginx y nueva revisión
+--------------------------------------------------------------------------------
+CONSTRUCCIÓN DE LA IMAGEN PERSONALIZADA:
+  mkdir -p ~/ARSO/Estudio/Docker/helloapp-ga110 && cd $_
+  cat > Dockerfile <<'EOF'
+FROM nginx:latest
+RUN echo '<h1>Welcome to nginx by ga110!</h1>' > /usr/share/nginx/html/index.html
+EOF
+  docker build -t $HOST/nginx:ga110-custom .
+  docker push $HOST/nginx:ga110-custom
+
+NUEVA REVISIÓN EN CLOUD RUN:
+  gcloud run deploy hellonga-ga110 \
+    --image=$HOST/nginx:ga110-custom \
+    --region=europe-west1 \
+    --allow-unauthenticated --port=80 --quiet
+
+  curl -s $URL              # <h1>Welcome to nginx by ga110!</h1>
+
+CONCEPTO (pregunta de examen):
+  Cada deploy crea una REVISIÓN inmutable. Cloud Run mantiene el traffic split
+  entre revisiones. Puedes volver atrás con:
+    gcloud run services update-traffic hellonga-ga110 --to-revisions=<REVISION>=100
+  Listar: gcloud run revisions list --service=hellonga-ga110 --region=europe-west1
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Desplegar Ghost (blogserver-ga110)
+--------------------------------------------------------------------------------
+IMAGEN:
+  docker pull ghost:latest
+  docker tag ghost:latest $HOST/ghost:ga110
+  docker push $HOST/ghost:ga110
+
+DESPLIEGUE INICIAL (sin BD aún, para ver el fallo esperado):
+  gcloud run deploy blogserver-ga110 \
+    --image=$HOST/ghost:ga110 \
+    --region=europe-west1 --allow-unauthenticated \
+    --port=2368 --quiet
+
+  URL_BLOG=$(gcloud run services describe blogserver-ga110 --region=europe-west1 \
+             --format='value(status.url)')
+  curl -s $URL_BLOG/ghost    # "We'll be right back" (fallo esperado)
+
+¿POR QUÉ FALLA? (pregunta de examen):
+  Ghost NO arranca sin una base de datos válida ni con la URL pública
+  mal configurada. Los logs lo dicen:
+    gcloud run services logs read blogserver-ga110 --region=europe-west1 --limit=50
+  La variable url debe ser la HTTPS completa; Cloud Run termina TLS en el borde
+  y el contenedor recibe HTTP, por eso Ghost necesita saber su URL externa.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — BD persistente y variables de entorno
+--------------------------------------------------------------------------------
+OPCIÓN A (la que usa el lab, sin coste extra: SQLite en un volumen):
+  Cloud Run permite montar un volumen efímero o, mejor, un "volume backed by
+  Cloud Storage" (o crear la BD dentro del contenedor y aceptar que no persiste
+  entre revisiones). Para cumplir el apartado 7 de verdad, usamos Cloud SQL.
+
+OPCIÓN B (recomendada y verificable: Cloud SQL for PostgreSQL):
+CONSOLA WEB:
+  ☰ > SQL > Crear instancia > PostgreSQL:
+    ID: ghostdb-ga110
+    Contraseña root: (guardarla, no versionarla)
+    Región: europe-west1
+    Crear. Luego crear la BD "ghost" y el usuario "ghostuser".
+
+TERMINAL:
+  gcloud sql instances create ghostdb-ga110 \
+    --database-version=POSTGRES_15 --tier=db-f1-micro --region=europe-west1
+  gcloud sql databases create ghost --instance=ghostdb-ga110
+  gcloud sql users create ghostuser --instance=ghostdb-ga110 --password=SECRETO
+
+CONECTAR CLOUD RUN A CLOUD SQL (consola):
+  Cloud Run > blogserver-ga110 > pestaña "Conexiones" > "Añadir conexión" >
+  seleccionar ghostdb-ga110 > Guardar y redesplegar.
+
+VARIABLES DE ENTORNO (consola: Variables y secretos > Añadir):
+  url                            = https://blogserver-ga110-<hash>.ew.gateway.dev
+  database__client               = pg
+  database__connection__host     = /cloudsql/arso-lab-ga110-2:europe-west1:ghostdb-ga110
+  database__connection__user     = ghostuser
+  database__connection__password = SECRETO
+  database__connection__database = ghost
+  database__connection__ssl      = true
+  NODE_ENV                       = production
+
+TERMINAL equivalente (con connection-name):
+  CONN=$(gcloud sql instances describe ghostdb-ga110 \
+         --format='value(connectionName)')
+  gcloud run services update blogserver-ga110 --region=europe-west1 \
+    --add-cloudsql-instances=$CONN \
+    --set-env-vars="url=$URL_BLOG,database__client=pg,database__connection__host=/cloudsql/$CONN,database__connection__user=ghostuser,database__connection__password=SECRETO,database__connection__database=ghost,database__connection__ssl=true"
+
+CREAR LA CUENTA DE ADMIN:
+  Abrir $URL_BLOG/ghost → formulario de configuración → nombre, email,
+  contraseña → "Create account".
+
+VERIFICACIÓN:
+  curl -s $URL_BLOG/ghost | grep -i "ghost"    # panel de login/admin
+
+TRAMPAS:
+  - Sin url correcta, Ghost redirige a localhost y no carga el panel.
+  - Cloud SQL db-f1-micro es de los pocos recursos de B11 que SÍ factura;
+    borrarlo en la limpieza. Si el profesor admite SQLite, se puede hacer sin
+    Cloud SQL pero el contenido NO sobrevive al redeploy (falla el apartado 7).
+  - No versionar la contraseña: guárdala en un secret o en variable local.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Persistencia tras redeploy
+--------------------------------------------------------------------------------
+  1. Entrar en $URL_BLOG/ghost, crear un post "Prueba B11 ga110" y publicarlo.
+  2. Forzar nueva revisión:
+       gcloud run deploy blogserver-ga110 --image=$HOST/ghost:ga110 \
+         --region=europe-west1 --allow-unauthenticated --port=2368 --quiet
+  3. Abrir de nuevo $URL_BLOG y comprobar que el post sigue ahí.
+
+ARGUMENTO:
+  Cloud Run es STATELESS: el FS del contenedor se descarta en cada revisión.
+  La persistencia NO la da Cloud Run, la da la BD externa. Es la respuesta de
+  examen: "si borras el servicio y lo vuelves a crear, la imagen sigue en AR y
+  el contenido depende de la BD; si es persistente, se conserva".
+
+VERIFICACIÓN:
+  gcloud run services describe blogserver-ga110 --region=europe-west1 \
+    --format="value(spec.template.spec.containers[0].env)"
+  gcloud run revisions list --service=blogserver-ga110 --region=europe-west1
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh servicios
+
+ESPERADO: repo helloapp-ga110 en europe-west1, imagen tag ga110, servicios
+Ready, curl con "Welcome to nginx by ga110!", /ghost accesible, post persistente
+y revisión con minScale 0.
+
+COSTE (pregunta de examen):
+  gcloud run services describe blogserver-ga110 --region=europe-west1 \
+    --format="value(spec.template.metadata.annotations)"
+  # autoscaling.knative.dev/minScale: "0" → sin tráfico, coste 0 en Cloud Run.
+  Ojo: Cloud SQL sí factura aunque no haya tráfico.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA (evita el coste fantasma de Cloud SQL)
+--------------------------------------------------------------------------------
+  gcloud run services delete hellonga-ga110 --region=europe-west1 --quiet
+  gcloud run services delete blogserver-ga110 --region=europe-west1 --quiet
+  gcloud sql instances delete ghostdb-ga110 --quiet
+  gcloud artifacts docker images delete \
+    $HOST/nginx:ga110 $HOST/nginx:ga110-custom $HOST/ghost:ga110 --quiet
+  gcloud artifacts repositories delete helloapp-ga110 --location=europe-west1 --quiet
+  cd ~/ARSO/Estudio && ./scripts/inventario.sh | tail -6
+
+--------------------------------------------------------------------------------
+ TRAMPAS RECAPITULADAS
+--------------------------------------------------------------------------------
+- Host de AR completo: europe-west1-docker.pkg.dev/PROY/REPO/IMAGEN:TAG.
+- gcloud auth configure-docker europe-west1-docker.pkg.dev antes del push.
+- Cloud Run espera $PORT (8080); nginx escucha 80 → pasar --port=80.
+- Ghost sin BD válida muestra "We'll be right back"; revisar logs.
+- La variable url debe ser la URL HTTPS pública, no localhost.
+- Cloud Run escala a 0 (coste 0), pero Cloud SQL factura siempre: borrarla.
+- Cada deploy = revisión nueva; se puede hacer rollback con update-traffic.

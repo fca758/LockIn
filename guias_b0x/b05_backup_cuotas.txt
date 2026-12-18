@@ -1,0 +1,224 @@
+================================================================================
+ B05 — BACKUP, CRON Y CUOTAS
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B05_Backup_Cuotas.md
+ Tiempo: 60 min | Coste: 0 € | Evaluador: ./Evaluador/evaluar.sh storage
+================================================================================
+
+OBJETIVO
+--------
+Copia automática de /home con rotación y límite de disco por grupo (cuotas).
+
+ENUNCIADO (apartados)
+---------------------
+1. Crear grupo estudiantes y usuario estudiante-A.
+2. Cuota 500 MB al grupo, aviso a los 450 MB.
+3. Script /home/ubuntu/copia_seguridad.sh:
+   - comprime /home en copia-$LOGIN-dd_mm_aaaa.tar.gz;
+   - guarda en la raíz del volumen (NO en subdirectorio);
+   - borra copias antiguas cuando falte espacio, conservando al menos 5.
+4. Programar a las 01:00 con cron.
+5. Demostrar ejecución (forzar o mirar log).
+6. Verificar que estudiante-A no pasa de 500 MB.
+
+VARIABLES
+---------
+  VM=servidor-ga110  LOGIN=ga110  DEST=/mnt/disks/mnt_dir
+  SCRIPT=/home/ubuntu/copia_seguridad.sh
+
+REQUISITO: VM con volumen montado (B03). Si cerramos B04, recrear VM + vol-ga110.
+
+--------------------------------------------------------------------------------
+ PASO 0 — Recrear escenario si hace falta
+--------------------------------------------------------------------------------
+  cd ~/ARSO/LockIn
+  ./crear_debian_base.sh servidor-ga110 us-central1-a
+  ./crear_disco.sh vol-ga110 20 us-central1-a
+  ./acoplar_disco.sh servidor-ga110 vol-ga110 us-central1-a
+
+DENTRO DE LA VM (formatear/montar/fstab por UUID, igual que B03):
+  sudo mkfs.ext4 /dev/disk/by-id/google-vol-ga110
+  sudo mkdir -p /mnt/disks/mnt_dir
+  sudo mount /dev/disk/by-id/google-vol-ga110 /mnt/disks/mnt_dir
+  UUID=$(sudo blkid -s UUID -o value /dev/disk/by-id/google-vol-ga110)
+  echo "UUID=$UUID /mnt/disks/mnt_dir ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+  sudo mount -a
+
+TRAMPA DEL ENUNCIADO: las copias van DIRECTAMENTE en /mnt/disks/mnt_dir, sin
+subdirectorios. El evaluador busca copia-*.tar.gz en la raíz.
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Grupo y usuario
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo groupadd estudiantes
+  sudo useradd -m -g estudiantes -s /bin/bash estudiante-A
+  sudo passwd estudiante-A
+
+  id estudiante-A
+  # uid=1004(estudiante-A) gid=1005(estudiantes) groups=1005(estudiantes)
+
+¿POR QUÉ GRUPO? La cuota se aplica a estudiantes; cualquier usuario del grupo
+consume el mismo límite. Escala sin repetir setquota por usuario.
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Cuotas 450/500 MB (CON EL FIX DE ext4 MODERNO)
+--------------------------------------------------------------------------------
+GOTCHA REAL QUE NOS PASÓ:
+  `quotacheck -cugm /` -> "command not found" (no estaba instalado quota).
+  `quotaon -v /` -> "cannot find //aquota.group ... external quota files on
+   ext4 are deprecated ... enable the feature with tune2fs -O quota".
+En Debian 12/13 el mecanismo es el feature INTERNO de ext4. NO usar quotacheck.
+
+PROCEDIMIENTO CORRECTO:
+  sudo apt update && sudo apt install -y quota
+
+  sudo nano /etc/fstab
+  # En la línea del root ( / ), añadir usrquota,grpquota a las opciones:
+  # PARTUUID=... / ext4 rw,discard,errors=remount-ro,usrquota,grpquota 0 1
+  NO tocar la línea de /mnt/disks/mnt_dir.
+
+  sudo mount -o remount /
+  sudo tune2fs -O quota /dev/sda1     # /dev/sda1 = root; ver con findmnt /
+  sudo quotaon -v /                   # ya NO debe quejarse de archivos externos
+  sudo repquota -a | head
+
+FIJAR LA CUOTA (bloques de 1 KB):
+  450 MB = 460800 bloques  -> soft (aviso)
+  500 MB = 512000 bloques  -> hard (corte)
+  sudo setquota -g estudiantes 460800 512000 0 0 /
+  sudo repquota -g / | grep estudiantes
+  # estudiantes  --  0 0  460800 512000 ...
+
+SOFT vs HARD (pregunta de examen):
+  soft = aviso, se puede superar temporalmente (periodo de gracia).
+  hard = corte seco, el kernel devuelve EDQUOT.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Script de copia con rotación
+--------------------------------------------------------------------------------
+  sudo mkdir -p /home/ubuntu
+  sudo nano /home/ubuntu/copia_seguridad.sh
+
+CONTENIDO:
+  #!/bin/bash
+  # Copia de /home en el volumen montado, con rotación.
+  LOGIN=ga110
+  ORIGEN=/home
+  DEST=/mnt/disks/mnt_dir
+  FECHA=$(date +%d_%m_%Y)
+  DESTINO="$DEST/copia-$LOGIN-$FECHA.tar.gz"
+  LOG=/var/log/copia_seguridad.log
+  MAX=5
+
+  echo "[$(date)] INICIO copia" >> "$LOG"
+
+  # Rotar ANTES de comprimir si el volumen está lleno
+  USO=$(df -P "$DEST" | awk 'NR==2 {print $5}' | tr -d '%')
+  if [ "$USO" -ge 90 ]; then
+    echo "[$(date)] Uso ${USO}%: rotando" >> "$LOG"
+    ls -1t "$DEST"/copia-*.tar.gz 2>/dev/null | tail -n +$((MAX+1)) | xargs -r rm -f
+  fi
+
+  # Comprimir /home (el destino está fuera de /home: no se copia a sí mismo)
+  if tar -czf "$DESTINO" -C / home 2>>"$LOG"; then
+    echo "[$(date)] OK $DESTINO ($(du -h "$DESTINO" | cut -f1))" >> "$LOG"
+  else
+    echo "[$(date)] ERROR tar" >> "$LOG"
+    rm -f "$DESTINO"      # no dejar copia corrupta
+    exit 1
+  fi
+
+  # Rotación final: conservar las 5 más recientes
+  ls -1t "$DEST"/copia-*.tar.gz 2>/dev/null | tail -n +$((MAX+1)) | xargs -r rm -f
+  echo "[$(date)] FIN. Copias: $(ls -1 "$DEST"/copia-*.tar.gz 2>/dev/null | wc -l)" >> "$LOG"
+
+PERMISOS:
+  sudo chmod +x /home/ubuntu/copia_seguridad.sh
+  sudo touch /var/log/copia_seguridad.log && sudo chmod 666 /var/log/copia_seguridad.log
+
+ARGUMENTOS PARA DEFENDER:
+  - tar -C / home -> guarda la ruta home/... y no se copia a sí mismo (destino en /mnt).
+  - Nombre copia-$LOGIN-dd_mm_aaaa.tar.gz -> date +%d_%m_%Y, literal del enunciado.
+  - Rotar ANTES: si el volumen está lleno, tar falla a medias y deja fichero corrupto.
+  - ls -1t | tail -n +6 | xargs rm -> ordena por fecha y borra desde la 6ª.
+  - Log con >> -> cron no muestra salida por pantalla.
+  - Rutas absolutas -> cron no hereda PATH.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Cron a las 01:00
+--------------------------------------------------------------------------------
+  sudo crontab -e
+  0 1 * * * /bin/bash /home/ubuntu/copia_seguridad.sh >> /var/log/copia_seguridad.log 2>&1
+
+  sudo crontab -l
+  systemctl status cron --no-pager
+
+ZONA HORARIA (si el profesor la pide):
+  sudo timedatectl set-timezone Europe/Madrid
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Demostrar ejecución sin esperar a la 01:00
+--------------------------------------------------------------------------------
+  sudo /bin/bash /home/ubuntu/copia_seguridad.sh
+  tail -n 20 /var/log/copia_seguridad.log
+  ls -lh /mnt/disks/mnt_dir/copia-ga110-*.tar.gz
+  tar -tzf "$(ls -1t /mnt/disks/mnt_dir/copia-ga110-*.tar.gz | head -1)" | head
+  grep CRON /var/log/syslog | tail -10
+
+OJO: el fichero es copia-ga110-dd_mm_aaaa.tar.gz (LOGIN antes que FECHA).
+
+PROBAR ROTACIÓN (convence mucho en el vídeo):
+  cd /mnt/disks/mnt_dir
+  for d in 01 02 03 04 05 06 07; do touch copia-ga110-${d}_12_2026.tar.gz; done
+  sudo /bin/bash /home/ubuntu/copia_seguridad.sh
+  ls -1t copia-*.tar.gz | wc -l    # <= 5
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Verificar la cuota con dd
+--------------------------------------------------------------------------------
+  sudo su - estudiante-A
+  cd /home/estudiante-A
+  dd if=/dev/zero of=grande.dat  bs=1M count=450   # OK, llega al soft
+  dd if=/dev/zero of=grande2.dat bs=1M count=60    # Disk quota exceeded
+  exit
+
+  sudo repquota -g / | grep estudiantes
+  # used ~460800, soft 460800, hard 512000, contador de gracia
+
+SI dd NO FALLA:
+  - sudo quotaon -v / (activo)
+  - id estudiante-A (pertenece a estudiantes)
+  - setquota -g (no -u)
+
+--------------------------------------------------------------------------------
+ VERIFICACIÓN FINAL (evaluador)
+--------------------------------------------------------------------------------
+  cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh storage
+  # Antes daba "WARN sin copias copia-*.tar.gz"; ahora debe pasar.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+DENTRO DE LA VM:
+  sudo crontab -r
+  sudo userdel -r estudiante-A
+  sudo groupdel estudiantes
+  sudo rm -f /home/ubuntu/copia_seguridad.sh
+  sudo rmdir /home/ubuntu
+  sudo rm -f /var/log/copia_seguridad.log
+  # Opcional: quitar usrquota,grpquota de /etc/fstab y mount -o remount /
+
+DESDE TU MÁQUINA:
+  cd ~/ARSO/LockIn
+  ./desacoplar_disco.sh servidor-ga110 vol-ga110 us-central1-a
+  gcloud compute disks delete vol-ga110 --zone=us-central1-a --quiet
+
+--------------------------------------------------------------------------------
+ TRAMPAS RECAPITULADAS
+--------------------------------------------------------------------------------
+- Copiar /home desde dentro de /home -> destino en /mnt, fuera de /home.
+- Copia en subdirectorio -> guardar en la RAÍZ del volumen.
+- quotaon "Cannot find quota file" -> en ext4 moderno: tune2fs -O quota, no quotacheck.
+- Cron no ejecuta -> systemctl status cron, rutas absolutas, log >>.
+- Copia corrupta si volumen lleno -> rotar antes de tar y borrar si falla.
+- dd ignora cuota -> revisar quotaon, id, setquota -g.

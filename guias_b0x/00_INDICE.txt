@@ -1,0 +1,60 @@
+================================================================================
+ LockIn — Guías paso a paso B01..B12 (ARSO 2026/27)
+ Rama: lab/b0x-guias
+================================================================================
+
+QUÉ ES ESTO
+-----------
+Desarrollo completo, detallado y argumentado de cada ejercicio B0X.
+Cada guía cubre:
+  - Qué pide el enunciado (apartados).
+  - Qué hacer desde la CONSOLA WEB de GCP (prioridad).
+  - Qué hacer desde TERMINAL / Cloud Shell (gcloud).
+  - Qué hacer DENTRO DE LA MV (comandos Linux).
+  - Verificación (cómo demostrar que funciona).
+  - Trampas/gotchas reales.
+  - Limpieza (coste 0 €).
+
+PERFIL DEL LABORATORIO (cargar siempre antes de tocar nada)
+-----------------------------------------------------------
+  LOGIN=ga110
+  PROJECT=arso-lab-ga110-2
+  REGION=us-central1
+  ZONE=us-central1-a
+  PROFESOR=gauteri040104@gmail.com          # simulado; NO tocar al real
+  CUENTA_LAB=gauteri0304@gmail.com
+  CUENTA_INST=ga110@inlumine.ual.es          # NO usar en el lab
+
+Comprobación obligatoria antes de cualquier comando:
+  gcloud config configurations activate lab
+  gcloud config list
+  # account = gauteri0304@gmail.com
+  # project = arso-lab-ga110-2
+  # compute/region = us-central1
+  # compute/zone   = us-central1-a
+
+REGLAS DE ORO
+-------------
+1. Nunca tocar la cuenta institucional ni al profesor real.
+2. Facturación/IAM del proyecto: ya hechos manualmente por el usuario (no repetir).
+3. Antes de crear/borrar recursos GCP: confirmación explícita del usuario.
+4. Coste objetivo 0 €: borrar todo al terminar cada ejercicio.
+5. Preferir consola web; terminal/Cloud Shell para SSH y comandos internos.
+6. Usar /dev/disk/by-id/google-<nombre>, NUNCA /dev/sdb/sdc.
+7. Antes de reiniciar tras tocar fstab: sudo mount -a && findmnt --verify.
+8. Al terminar: ~/ARSO/Estudio/scripts/inventario.sh  (debe quedar limpio).
+
+ÍNDICE
+------
+  guias_b0x/b01_proyecto_iam.txt      B01 — Proyecto, facturación e IAM
+  guias_b0x/b02_compute_ssh.txt        B02 — Cómputo, SSH y acceso web
+  guias_b0x/b03_discos_fstab.txt       B03 — Discos, fstab y copias
+  guias_b0x/b04_raid_lvm.txt           B04 — RAID y LVM
+  guias_b0x/b05_backup_cuotas.txt      B05 — Backup, cron y cuotas
+  guias_b0x/b06_redes_gcp.txt          B06 — Redes GCP
+  guias_b0x/b07_mikrotik.txt           B07 — Mikrotik RouterOS
+  guias_b0x/b08_servicios_web.txt      B08 — Servicios web, TLS y proxy
+  guias_b0x/b09_docker_swarm.txt       B09 — Docker, Swarm y SSHFS
+  guias_b0x/b10_gke.txt                B10 — GKE y volúmenes persistentes
+  guias_b0x/b11_serverless.txt         B11 — Serverless y Artifact Registry
+  guias_b0x/b12_produccion.txt         B12 — Producción: MIG+LB, correo y LDAP
