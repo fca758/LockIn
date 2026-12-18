@@ -1,0 +1,168 @@
+================================================================================
+ PRÁCTICA 4 — MIKROTIK, RUTAS Y CONECTIVIDAD ENTRE REDES
+ (Fuente: ~/ARSO/Pratica_4_2026-27.pdf)
+================================================================================
+
+OBJETIVO
+--------
+Implementar una topología con un router Mikrotik que permita a una MV sin IP
+pública (servidor-ga110) salir a Internet y ser accedida desde cliente-ga110.
+
+NOMBRES (login = ga110)
+-----------------------
+  redes:     net-ga110 (10.10.1.0/24), net2-ga110 (10.10.2.0/24)
+  router:    mikrotik-ga110  (3 interfaces: net-ga110, net2-ga110, externa)
+  servidor:  servidor-ga110  (solo IP interna, en net2-ga110)
+  cliente:   cliente-ga110   (en net-ga110, con IP externa para SSH)
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Topología y redes personalizadas
+--------------------------------------------------------------------------------
+CONSOLA: VPC Network > Redes VPC > Crear red VPC personalizada.
+
+  gcloud compute networks create net-ga110  --subnet-mode=custom --mtu=1460
+  gcloud compute networks subnets create subnet-ga110 \
+    --network=net-ga110 --region=us-central1 --range=10.10.1.0/24
+  gcloud compute networks create net2-ga110 --subnet-mode=custom --mtu=1460
+  gcloud compute networks subnets create subnet2-ga110 \
+    --network=net2-ga110 --region=us-central1 --range=10.10.2.0/24
+
+NOTA 6 del PDF: en GCP se recomienda ELIMINAR la ruta de acceso a Internet por
+defecto de net2-ga110, para que el único camino sea el router Mikrotik.
+
+CONSOLA: VPC Network > Rutas > buscar la ruta 0.0.0.0/0 de net2-ga110 > Borrar.
+  gcloud compute routes list --filter="network~net2-ga110"
+  gcloud compute routes delete <nombre-ruta> --quiet
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — MV Mikrotik mikrotik-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Crear instancia desde la imagen de RouterOS (descargada de mikrotik.com
+y subida como imagen personalizada, nota 8).
+  - Nombre: mikrotik-ga110
+  - Tipo: e2-small (necesita 3 NIC)
+  - Interfaz 1: net-ga110 / subnet-ga110, IP interna 10.10.1.2
+  - Interfaz 2: net2-ga110 / subnet2-ga110, IP interna 10.10.2.2
+  - Interfaz 3: red externa, IP efímera pública
+  - MTU 1460 (nota 12)
+
+Antes de tocar WebFig, poner contraseña a admin (nota 10): entrar por consola
+serial y `password` → nueva contraseña. Si no, RouterOS bloquea WebFig.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Configurar interfaces en WebFig
+--------------------------------------------------------------------------------
+Navegar a https://<IP_PÚBLICA_MIKROTIK> (WebFig).
+  /IP > Addresses: asignar 10.10.1.2/24 a ether1 y 10.10.2.2/24 a ether2.
+  /IP > DHCP Client: activar en ether3 (la externa) para tomar IP del proveedor.
+  /IP > Routes: comprobar ruta por defecto vía ether3.
+
+Abrir el puerto de WebFig con LockIn:
+  ./abrir_puerto.sh allow-webfig-ga110 tcp:443 mikrotik
+(En GCP el puerto 443 suele estar restringido; nota 9 sugiere configurar 443
+para WebFig y dejar 80 libre.)
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Dos MVs con SSH por contraseña
+--------------------------------------------------------------------------------
+Crear servidor-ga110 (en net2-ga110, SIN IP externa) y cliente-ga110
+(en net-ga110, CON IP externa), ambas Ubuntu 22.04:
+
+  ./crear_ubuntu_base.sh servidor-ga110 us-central1-a
+  # luego en consola: cambiar su red a net2-ga110/subnet2-ga110 y quitar IP externa
+  ./crear_ubuntu_base.sh cliente-ga110  us-central1-a
+
+Habilitar contraseña en ambas (nota 15: servidor-ga110 no tiene IP exterior,
+así que se accede vía SSH desde mikrotik o puerto serial):
+
+  ./habilitar_ssh_por_contrasena.sh servidor-ga110 us-central1-a ubuntu
+  ./habilitar_ssh_por_contrasena.sh cliente-ga110  us-central1-a ubuntu
+
+El script pide la contraseña por prompt (no la deja en el historial) y ajusta
+PasswordAuthentication/KbdInteractive en sshd_config.
+
+Regla de firewall que permita desde cliente a servidor (nota 16):
+  ./abrir_puerto.sh allow-ssh-net2-ga110 tcp:22 linux-ssh 10.10.1.0/24
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Desactivar antispoofing en Mikrotik
+--------------------------------------------------------------------------------
+CONSOLA: Compute Engine > Instancias > mikrotik-ga110 > Editar > Interfaces de red
+> desmarcar "Habilitar tráfico spoofado" (equivale a desactivar seguridad en
+OpenStack, nota 18). Sin esto, el router descarta paquetes cuyo origen no
+coincide con su interfaz.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Instalar Apache en servidor-ga110
+--------------------------------------------------------------------------------
+Desde cliente-ga110, saltando por Mikrotik:
+  ssh ubuntu@10.10.2.3       # IP interna del servidor
+  sudo apt update
+  sudo apt install -y apache2
+  echo '<h1>servidor-ga110</h1>' | sudo tee /var/www/html/index.html
+
+O con LockIn, si queremos Apache desde cero:
+  ./crear_debian_apache.sh servidor-ga110 us-central1-a
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Ruta estática en cliente-ga110
+--------------------------------------------------------------------------------
+Dentro de cliente-ga110:
+  sudo ip route add 10.10.2.0/24 via 10.10.1.2
+  # persistente:
+  sudo nano /etc/netplan/50-cloud-init.yaml
+  # añadir bajo el interface:
+  #   routes:
+  #     - to: 10.10.2.0/24
+  #       via: 10.10.1.2
+  sudo netplan apply
+  ping 10.10.2.3
+  curl http://10.10.2.3     # debe mostrar el index de Apache
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Acceso al entorno web desde fuera
+--------------------------------------------------------------------------------
+Dos opciones:
+  a) Desde el propio cliente (10.10.1.x) con curl, como arriba.
+  b) Publicar el servicio a través de Mikrotik: en WebFig, /IP > Firewall > NAT:
+     chain=dstnat dst-port=80 protocol=tcp action=dst-nat
+     to-addresses=10.10.2.3 to-ports=80
+
+Y abrir el puerto en GCP hacia la MV Mikrotik:
+  ./abrir_puerto.sh allow-web-ga110 tcp:80 mikrotik
+
+PRUEBA: http://<IP_PÚBLICA_MIKROTIK>/ muestra la página del servidor.
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — NAT en Mikrotik (salida a Internet)
+--------------------------------------------------------------------------------
+WebFig > /IP > Firewall > NAT > Add:
+  chain=srcnat  out-interface=ether3  action=masquerade
+
+Esto permite que servidor-ga110 (sin IP pública) navegue:
+  ssh ubuntu@10.10.2.3
+  curl https://google.com
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Persistencia
+--------------------------------------------------------------------------------
+  - Mikrotik: WebFig guarda la configuración sola; hacer `/system backup save`
+    y exportar script por si se reinicia.
+  - Cliente: netplan con la ruta estática (ya hecho en apartado 7).
+  - Servidor: Apache ya habilitado con systemctl.
+  - Firewall de GCP: reglas creadas con LockIn son persistentes por proyecto.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  ./cerrar_puerto.sh allow-webfig-ga110 -y
+  ./cerrar_puerto.sh allow-ssh-net2-ga110 -y
+  ./cerrar_puerto.sh allow-web-ga110 -y
+  ./borrar_maquina.sh servidor-ga110 us-central1-a -y
+  ./borrar_maquina.sh cliente-ga110  us-central1-a -y
+  ./borrar_maquina.sh mikrotik-ga110 us-central1-a -y
+  gcloud compute networks subnets delete subnet-ga110  --region=us-central1 --quiet
+  gcloud compute networks subnets delete subnet2-ga110 --region=us-central1 --quiet
+  gcloud compute networks delete net-ga110  --quiet
+  gcloud compute networks delete net2-ga110 --quiet
+  ./resumen_proyecto.sh

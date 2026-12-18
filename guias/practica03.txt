@@ -1,0 +1,268 @@
+================================================================================
+ PRÁCTICA 3 — USUARIOS, CUOTAS, BACKUP, SHELLINABOX, VPN Y RAID 5
+ (Fuente: ~/ARSO/Práctica_3_2026-27.pdf)
+ Relación directa con el bloque B05 ya empezado en ~/ARSO/Estudio
+================================================================================
+
+OBJETIVO
+--------
+Gestionar usuarios/grupos con cuotas, programar copias, acceder por shellinabox,
+montar RAID 5 persistente, levantar VPN y simular caída/recuperación.
+
+NOMBRES (login = ga110)
+-----------------------
+  MV principal:  mv-principal-ga110
+  grupos:        estudiantes, profesores
+  usuarios:      estudiante-A, estudiante-B, profesor-A
+  volúmenes:     vol-cs1-ga110, vol-cs2-ga110 (10 GB cada uno)
+  RAID 5:        vol-a-ga110, vol-b-ga110, vol-c-ga110 -> /mnt/raid5
+  script:        /home/ubuntu/copia_seguridad.sh
+  VPN:           WireGuard (udp:51820) u OpenVPN (tcp:443)
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — MV Linux mv-principal-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Ubuntu 22.04, e2-micro (o e2-small si va justa de RAM), 10 GB,
+zona us-central1-a, etiqueta linux-ssh.
+
+  cd ~/ARSO/LockIn
+  ./crear_ubuntu_base.sh mv-principal-ga110 us-central1-a
+  ./abrir_puerto.sh allow-ssh-ga110 tcp:22 linux-ssh
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Actualizar el sistema
+--------------------------------------------------------------------------------
+Dentro de la VM:
+  sudo apt update && sudo apt upgrade -y
+  sudo apt install -y quota mdadm nmap shellinabox wireguard
+  sudo reboot
+
+Tras el reinicio, vuelve a entrar. Es normal que tarde un par de minutos.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Grupos estudiantes y profesores + usuarios
+--------------------------------------------------------------------------------
+  sudo groupadd estudiantes
+  sudo groupadd profesores
+  sudo useradd -m -g estudiantes -s /bin/bash estudiante-A
+  sudo useradd -m -g estudiantes -s /bin/bash estudiante-B
+  sudo useradd -m -g profesores  -s /bin/bash profesor-A
+  sudo passwd estudiante-A
+
+VERIFICACIÓN:
+  id estudiante-A
+  getent group estudiantes
+
+¿POR QUÉ grupos? Para aplicar la cuota de 500 MB a todos los estudiantes de una
+vez con `setquota -g`, no usuario por usuario.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Cuota de 500 MB (aviso 450 MB)
+--------------------------------------------------------------------------------
+GOTCHA YA RESUELTO EN EL LAB: Debian/Ubuntu moderno usa el feature interno de
+ext4. NO usar `quotacheck` (está deprecated y da `command not found` si no está
+instalado `quota`). Procedimiento correcto:
+
+  1) Instalar: sudo apt install -y quota
+  2) Editar /etc/fstab, en la línea del root añadir usrquota,grpquota:
+     PARTUUID=... / ext4 rw,discard,errors=remount-ro,usrquota,grpquota 0 1
+  3) sudo mount -o remount /
+  4) sudo tune2fs -O quota /dev/sda1     # /dev/sda1 = root; ver con findmnt /
+  5) sudo quotaon -v /
+  6) sudo repquota -a | head
+
+Fijar la cuota en bloques de 1 KB:
+  450 MB = 460800 bloques (soft = aviso)
+  500 MB = 512000 bloques (hard = corte)
+  sudo setquota -g estudiantes 460800 512000 0 0 /
+
+Comprobar:
+  sudo repquota -g / | grep estudiantes
+
+PRUEBA:
+  sudo su - estudiante-A
+  dd if=/dev/zero of=grande.dat bs=1M count=450    # OK
+  dd if=/dev/zero of=grande2.dat bs=1M count=60    # Disk quota exceeded
+  exit
+
+Si el segundo dd no falla: revisar `quotaon -v /`, `id estudiante-A` y que
+`setquota` llevo `-g` (no `-u`).
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Acceso por shellinabox (HTTP)
+--------------------------------------------------------------------------------
+  sudo apt install -y shellinabox
+  sudo nano /etc/default/shellinabox
+  SHELLINABOX_ARGS="--no-beep --disable-ssl"
+  sudo systemctl restart shellinabox
+
+Abrir puerto 4200:
+  cd ~/ARSO/LockIn && ./abrir_puerto.sh allow-shellinabox-ga110 tcp:4200 linux-ssh
+
+PRUEBA: http://<IP>:4200 y entrar con estudiante-A (tiene contraseña del paso 3).
+Si sale `Error opening terminal: xterm-kitty`: sudo apt install ncurses-term;
+export TERM=xterm-256color.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Añadir dos discos de 10 GB vol-cs1 y vol-cs2
+--------------------------------------------------------------------------------
+  ./crear_disco.sh vol-cs1-ga110 10 us-central1-a
+  ./crear_disco.sh vol-cs2-ga110 10 us-central1-a
+  ./acoplar_disco.sh mv-principal-ga110 vol-cs1-ga110 us-central1-a
+  ./acoplar_disco.sh mv-principal-ga110 vol-cs2-ga110 us-central1-a
+
+Dentro de la VM:
+  sudo mkfs.ext4 /dev/disk/by-id/google-vol-cs1-ga110
+  sudo mkfs.ext4 /dev/disk/by-id/google-vol-cs2-ga110
+  sudo mkdir -p /mnt/disks/cs1 /mnt/disks/cs2
+  sudo mount /dev/disk/by-id/google-vol-cs1-ga110 /mnt/disks/cs1
+  sudo mount /dev/disk/by-id/google-vol-cs2-ga110 /mnt/disks/cs2
+
+TRAMPA DEL ENUNCIADO (notas 5 y 7 del PDF): los ficheros se guardan DIRECTAMENTE
+en la raíz del directorio montado, sin subdirectorios.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Script /home/ubuntu/copia_seguridad.sh con cron
+--------------------------------------------------------------------------------
+  sudo mkdir -p /home/ubuntu
+  sudo nano /home/ubuntu/copia_seguridad.sh
+
+Contenido (idéntico al usado en B05, con LOGIN=ga110):
+
+  #!/bin/bash
+  LOGIN=ga110
+  ORIGEN=/home
+  DEST=/mnt/disks/cs1
+  FECHA=$(date +%d_%m_%Y)
+  DESTINO="$DEST/copia-$LOGIN-$FECHA.tar.gz"
+  LOG=/var/log/copia_seguridad.log
+  MAX=5
+  echo "[$(date)] INICIO" >> "$LOG"
+  USO=$(df -P "$DEST" | awk 'NR==2 {print $5}' | tr -d '%')
+  if [ "$USO" -ge 90 ]; then
+    ls -1t "$DEST"/copia-*.tar.gz 2>/dev/null | tail -n +$((MAX+1)) | xargs -r rm -f
+  fi
+  if tar -czf "$DESTINO" -C / home 2>>"$LOG"; then
+    echo "[$(date)] OK $DESTINO" >> "$LOG"
+  else
+    echo "[$(date)] ERROR tar" >> "$LOG"; rm -f "$DESTINO"; exit 1
+  fi
+  ls -1t "$DEST"/copia-*.tar.gz 2>/dev/null | tail -n +$((MAX+1)) | xargs -r rm -f
+
+Permisos y log:
+  sudo chmod +x /home/ubuntu/copia_seguridad.sh
+  sudo touch /var/log/copia_seguridad.log && sudo chmod 666 /var/log/copia_seguridad.log
+
+Cron a las 01:00 (nota 6 del PDF):
+  sudo crontab -e
+  0 1 * * * /bin/bash /home/ubuntu/copia_seguridad.sh >> /var/log/copia_seguridad.log 2>&1
+
+Demostración sin esperar:
+  sudo /bin/bash /home/ubuntu/copia_seguridad.sh
+  tail -20 /var/log/copia_seguridad.log
+  ls -lh /mnt/disks/cs1/copia-ga110-*.tar.gz
+  grep CRON /var/log/syslog | tail
+
+ROTACIÓN: `ls -1t | tail -n +6 | xargs rm` conserva las 5 más recientes.
+Rotar ANTES de tar evita copias corruptas si el volumen está lleno.
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Capturas de topología en vol-cs1 y vol-cs2
+--------------------------------------------------------------------------------
+Guardar directamente:
+  /mnt/disks/cs1/topologia-inicial-ga110.png
+  /mnt/disks/cs2/topologia-final-ga110.png
+
+Desde tu equipo puedes subirlas con:
+  gcloud compute scp captura.png ga110@mv-principal-ga110:/mnt/disks/cs1/ --zone=us-central1-a
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — VPN (WireGuard recomendado en GCP; nota 10: udp/51820)
+--------------------------------------------------------------------------------
+En la MV servidor:
+  sudo apt install -y wireguard
+  sudo mkdir -p /etc/wireguard
+  cd /etc/wireguard
+  wg genkey | sudo tee server_private.key | wg pubkey | sudo tee server_public.key
+  sudo chmod 600 server_private.key
+
+  sudo nano wg0.conf:
+  [Interface]
+  Address = 10.9.0.1/24
+  ListenPort = 51820
+  PrivateKey = <server_private.key>
+  PostUp = iptables -A FORWARD -i wg0 -j ACCEPT; iptables -t nat -A POSTROUTING -o ens4 -j MASQUERADE
+  PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -t nat -D POSTROUTING -o ens4 -j MASQUERADE
+
+Habilitar reenvío IPv4 (nota 11):
+  echo 'net.ipv4.ip_forward=1' | sudo tee -a /etc/sysctl.conf
+  sudo sysctl -p
+  sudo systemctl enable --now wg-quick@wg0
+
+Cliente (en tu equipo o segunda MV):
+  wg genkey | tee client_private.key | wg pubkey > client_public.key
+  Añadir en servidor: [Peer] PublicKey=<client_public> AllowedIPs=10.9.0.2/32
+  Cliente wg0.conf: [Interface] Address=10.9.0.2/24, PrivateKey=... ;
+                     [Peer] PublicKey=<server_public>, Endpoint=<IP>:51820,
+                     AllowedIPs=10.9.0.0/24, PersistentKeepalive=25
+  sudo wg-quick up wg0
+
+Abrir puerto:
+  ./abrir_puerto.sh allow-wireguard-ga110 udp:51820 linux-ssh
+
+VERIFICACIÓN: `sudo wg show`, ping 10.9.0.1 desde el cliente.
+
+Si el enunciado pide OpenVPN en cambio: tcp:443 y `sudo systemctl start openvpn@server`.
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Simular mal funcionamiento y arrancar de nuevo
+--------------------------------------------------------------------------------
+CONSOLA: parar mv-principal-ga110 (o desde LockIn):
+  ./start_stop_vm.sh stop mv-principal-ga110 us-central1-a
+Comprobar en consola que el estado es TERMINATED y que el disco sigue existiendo.
+  ./start_stop_vm.sh start mv-principal-ga110 us-central1-a
+Verificar que los volúmenes siguen montados (por fstab) y que el cron sigue ahí.
+
+--------------------------------------------------------------------------------
+ APARTADO 11 — Intercambiar volumen con un compañero
+--------------------------------------------------------------------------------
+1) Parar la MV, desacoplar vol-cs2-ga110:
+   ./desacoplar_disco.sh mv-principal-ga110 vol-cs2-ga110 us-central1-a
+2) El compañero lo acopla a su MV:
+   ./acoplar_disco.sh mv-companero vol-cs2-ga110 us-central1-a
+3) Dentro de su MV, montarlo y leer el fichero de topología.
+4) Devolver el disco y volver a acoplarlo al principal.
+
+Punto a comentar: GCP no permite acoplar un disco a dos VMs en modo rw a la vez
+(zona compartida). Hay que parar/desacoplar primero.
+
+--------------------------------------------------------------------------------
+ APARTADOS 12-14 — RAID 5 persistente sobre vol-a/b/c
+--------------------------------------------------------------------------------
+  for v in a b c; do ./crear_disco.sh vol-$v-ga110 10 us-central1-a; done
+  ./montar_raid5.sh mv-principal-ga110 /mnt/raid5 \
+      vol-a-ga110 vol-b-ga110 vol-c-ga110 us-central1-a
+
+El script ya deja mdadm.conf y fstab por UUID. Para demostrar persistencia:
+  sudo reboot
+  cat /proc/mdstat && findmnt /mnt/raid5
+
+Simular fallo (si piden reconstrucción):
+  sudo mdadm --manage /dev/md0 --fail /dev/disk/by-id/google-vol-c-ga110
+  sudo mdadm --manage /dev/md0 --remove /dev/disk/by-id/google-vol-c-ga110
+  # crear vol-d-ga110, acoplarlo y:
+  sudo mdadm --manage /dev/md0 --add /dev/disk/by-id/google-vol-d-ga110
+  watch cat /proc/mdstat
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  cd ~/ARSO/LockIn
+  sudo crontab -r   # dentro de la VM
+  ./borrar_maquina.sh mv-principal-ga110 us-central1-a -y
+  for d in vol-cs1-ga110 vol-cs2-ga110 vol-a-ga110 vol-b-ga110 vol-c-ga110 vol-d-ga110; do
+    gcloud compute disks delete $d --zone=us-central1-a --quiet 2>/dev/null || true
+  done
+  ./cerrar_puerto.sh allow-shellinabox-ga110 -y
+  ./cerrar_puerto.sh allow-wireguard-ga110 -y
+  ./resumen_proyecto.sh

@@ -1,0 +1,158 @@
+================================================================================
+ PRÁCTICA 5 — SEGMENTACIÓN, ANÁLISIS DE PUERTOS Y DMZ
+ (Fuente: ~/ARSO/Pratica_5_2026-27.pdf)
+ Parte de la topología de la Práctica 4
+================================================================================
+
+OBJETIVO
+--------
+Analizar puertos abiertos, restringir el acceso a la MV cliente, ampliar la
+topología con una tercera red e implementar una DMZ.
+
+NOMBRES (login = ga110)
+-----------------------
+  redes:      net-ga110, net2-ga110, net3-ga110
+  cliente:    cliente-ga110
+  mikrotik:   mikrotik-ga110  (tres NIC)
+  windows:    windows-ga110   (RDP 3389)
+  servidor:   servidor-ga110  (HTTP 80)
+  DMZ:        net3-ga110 + firewallrules permitir-dmz-ga110
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Salvar la topología de la práctica anterior
+--------------------------------------------------------------------------------
+Antes de tocar nada, guarda una captura de la topología P4 en
+/mnt/disks/cs1/topologia-p4-ga110.png (si aún tienes los volúmenes de P3) o
+localmente. El enunciado pide comparar antes/después.
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Escanear puertos desde cliente-ga110
+--------------------------------------------------------------------------------
+Dentro de cliente-ga110:
+  sudo apt install -y nmap        # nota 8
+
+  nmap -sT -Pn 10.10.2.2          # Mikrotik (interfaz interna)
+  nmap -sU -Pn 10.10.2.2          # UDP: ver 51820 si hay VPN
+  nmap -sT -Pn 10.10.2.3          # servidor-ga110: debe salir 80/tcp
+  nmap -sT -Pn <IP_mikrotik>      # externa: 443 WebFig, 80 si hay NAT
+
+ANÁLISIS QUE HAY QUE COMENTAR:
+  - Cada puerto abierto amplía la superficie de ataque.
+  - 3389 (RDP) y 22 (SSH) son los más atacados por fuerza bruta.
+  - Servicios innecesarios deben cerrarse (regla de firewall o systemctl stop).
+
+Nota 9: se puede configurar 443 para WebFig y dejar 80 libre para el servicio web.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Restringir regla de cliente-ga110
+--------------------------------------------------------------------------------
+CONSOLA: VPC Network > Reglas de firewall > editar la regla que afecta a cliente.
+  - Origen: SOLO la IP pública desde la que te conectas (TU_IP/32).
+  - O si se pide "únicamente SSH": quitar todos los puertos salvo tcp:22.
+
+gcloud:
+  gcloud compute firewall-rules update allow-ssh-cliente-ga110 \
+    --source-ranges=TU_IP/32 --rules=tcp:22
+
+Comprobar con `nmap` desde otra IP que ya no responde.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Ampliación con net3-ga110 (nota 11: 3 interfaces)
+--------------------------------------------------------------------------------
+CONSOLA: crear tercera red y subred:
+  gcloud compute networks create net3-ga110 --subnet-mode=custom --mtu=1460
+  gcloud compute networks subnets create subnet3-ga110 \
+    --network=net3-ga110 --region=us-central1 --range=10.10.3.0/24
+
+Cambiar el tipo de mikrotik-ga110 a uno con 3 NIC (e2-standard-2 si hace falta)
+y añadir tercera interfaz en net3-ga110: 10.10.3.2/24.
+
+En WebFig: /IP > Addresses → añadir 10.10.3.2/24 a ether4 (o la que corresponda).
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Licencia gratuita de RouterOS (nota 12)
+--------------------------------------------------------------------------------
+La licencia free permite hasta 5 interfaces ethernet. Con 3 estamos dentro del
+límite. Si se superase, routerOS limita el ancho de banda o bloquea nuevas VLAN.
+Comprobar en WebFig: /System > License → "Free" y nivel 5.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Reproducción en bucle de vídeo (notas 13 y 14)
+--------------------------------------------------------------------------------
+En cliente-ga110, instalar navegador si hace falta:
+  sudo apt install -y firefox
+Abrir https://www.youtube.com, buscar un vídeo, clic derecho → "Repetir".
+Esto genera tráfico continuo para después comprobar que las reglas de DMZ
+solo permiten lo debido. Es una forma de "generar carga" para el apartado 7.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Implementar DMZ en net2-ga110 y net3-ga110
+--------------------------------------------------------------------------------
+CONSOLA: crear reglas de firewall (nota 15):
+
+  # Servicios permitidos hacia la DMZ
+  ./abrir_puerto.sh permitir-rdp-dmz-ga110  tcp:3389 mikrotik 0.0.0.0/0
+  ./abrir_puerto.sh permitir-http-dmz-ga110 tcp:80    mikrotik 0.0.0.0/0
+
+  # Conexión desde la DMZ hacia la red interna solo SSH
+  ./abrir_puerto.sh permitir-ssh-dmz-ga110  tcp:22 linux-ssh 10.10.3.0/24
+
+En WebFig (Mikrotik) añadir reglas de firewall:
+  chain=forward in-interface=ether4 out-interface=ether2 action=drop
+  chain=forward src-address=10.10.3.0/24 dst-port=80 protocol=tcp action=accept
+  chain=forward connection-state=established,related action=accept
+
+Regla general: TODO lo que no esté explícitamente permitido se deniega.
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Probar con Lynx (nota 16)
+--------------------------------------------------------------------------------
+Dentro de cliente-ga110:
+  sudo apt install -y lynx
+  lynx http://10.10.2.3       # servidor en la red interna: debe responder
+  lynx http://10.10.3.x       # servicio en DMZ: debe responder según reglas
+
+Si pierdes WebFig por 443 o RDP por 3389, nota 17: entra por consola serial y
+restaura la regla, o usa la IP interna 10.10.2.2 desde cliente.
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — Mejorar seguridad de las redes privadas
+--------------------------------------------------------------------------------
+Acciones recomendadas y argumentadas:
+  1. Reglas de firewall por etiquetas (target-tags), no globales.
+  2. Orígenes limitados a /32 donde sea posible.
+  3. Desactivar SSH por contraseña donde ya haya claves (PasswordAuthentication no).
+  4. Cerrar 3389 en Windows salvo desde bastión.
+  5. Reglas de Deny explícitas al final (aunque GCP por defecto ya deniega).
+
+Comprobar:
+  gcloud compute firewall-rules list --format='table(name,allowed,sourceRanges,targetTags)'
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Acceso exterior solo a lo debido
+--------------------------------------------------------------------------------
+Objetivo: desde Internet solo se vea el servicio web publicado, no SSH/RDP.
+  1. Borrar reglas de SSH/RDP全局es:
+     ./cerrar_puerto.sh allow-ssh-cliente-ga110 -y
+     ./cerrar_puerto.sh permitir-rdp-dmz-ga110 -y
+  2. Dejar solo:
+     ./abrir_puerto.sh allow-web-publico-ga110 tcp:80 mikrotik
+  3. Verificar desde el portátil:
+     curl http://<IP_MIKROTIK>       # OK
+     ssh ubuntu@<IP_MIKROTIK>        # debe fallar/timeout
+     nmap -Pn <IP_MIKROTIK>          # solo 80/tcp
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  for r in permitir-http-dmz-ga110 permitir-ssh-dmz-ga110 \
+           permitir-rdp-dmz-ga110 allow-web-publico-ga110 allow-webfig-ga110; do
+    ./cerrar_puerto.sh $r -y 2>/dev/null || true
+  done
+  ./borrar_maquina.sh mikrotik-ga110 us-central1-a -y
+  ./borrar_maquina.sh cliente-ga110  us-central1-a -y
+  ./borrar_maquina.sh windows-ga110  us-central1-a -y
+  ./borrar_maquina.sh servidor-ga110 us-central1-a -y
+  gcloud compute networks subnets delete subnet3-ga110 --region=us-central1 --quiet
+  gcloud compute networks delete net3-ga110 --quiet
+  ./resumen_proyecto.sh

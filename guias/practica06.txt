@@ -1,0 +1,218 @@
+================================================================================
+ PRÁCTICA 6 — REDES, RUTAS, DNS Y GRUPO DE INSTANCIAS ADMINISTRADO (MIG)
+ (Fuente: ~/ARSO/Practica_6_ARSO_Enunciado.pdf)
+================================================================================
+
+OBJETIVO
+--------
+Revisar rutas por defecto, crear redes personalizadas con varias subredes,
+configurar reglas de seguridad, desplegar 5 MVs, revisar DNS interno y crear un
+cluster web administrado con plantilla de instancia.
+
+NOMBRES (login = ga110)
+-----------------------
+  servidor web seguro: servidor-ga110
+  red automática:      net-ga110
+  red personalizada:   net2-ga110 (3 subredes)
+  regla:               permitir-ssh-icmp-net2-ga110
+  MVs:                 mv1-ga110 .. mv5-ga110 (e2-micro)
+  servidor web final:  servidorweb-ga110
+  plantilla:           plantilla-servidorweb-ga110
+  cluster:             clusterweb-ga110
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — MV servidor web seguro
+--------------------------------------------------------------------------------
+  ./crear_debian_apache.sh servidor-ga110 us-central1-a
+  ./abrir_puerto.sh allow-http-ga110 tcp:80 http-server
+  ./abrir_puerto.sh allow-https-ga110 tcp:443 http-server
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Revisar red por defecto y rutas automáticas
+--------------------------------------------------------------------------------
+CONSOLA: VPC Network > Redes VPC > default > Subredes.
+  VPC Network > Rutas: ver la ruta 0.0.0.0/0 que sale por Internet Gateway.
+
+  gcloud compute networks subnets list
+  gcloud compute routes list --filter="network~default"
+
+PREGUNTA A DEFENDER: la ruta por defecto permite a cualquier MV con IP externa
+salir a Internet. Si queremos controlar la salida, se elimina o se cambia el
+next-hop a una MV NAT (como en P4).
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Red net-ga110 en modo automático con varias subredes
+--------------------------------------------------------------------------------
+CONSOLA: Crear red VPC > Modo automático > Nombre net-ga110.
+GCP crea una subred por región (us-central1, us-east1, us-west1, europe-west1...).
+
+  gcloud compute networks create net-ga110 --subnet-mode=auto
+
+Comprobar:
+  gcloud compute networks subnets list --network=net-ga110
+
+Diferencia con modo personalizado: en automático no eliges rangos y GCP asigna
+automáticamente /20 por región. En P4/P5 usamos custom para controlar los rangos.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Red personalizada net2-ga110 con 3 subredes
+--------------------------------------------------------------------------------
+CONSOLA: Crear red VPC > Personalizado > net2-ga110, MTU 1460.
+Añadir tres subredes (notas 15, 17, 18, 19 del PDF, zonas us-east1-b,
+us-east1-c y us-west1-a):
+
+  gcloud compute networks create net2-ga110 --subnet-mode=custom --mtu=1460
+  gcloud compute networks subnets create subred1-ga110 \
+    --network=net2-ga110 --region=us-east1  --range=10.20.1.0/24
+  gcloud compute networks subnets create subred2-ga110 \
+    --network=net2-ga110 --region=us-east1  --range=10.20.2.0/24
+  gcloud compute networks subnets create subred3-ga110 \
+    --network=net2-ga110 --region=us-west1  --range=10.20.3.0/24
+
+CONCEPTO: las subredes son regionales, las zonas están dentro de la región.
+Un cluster MIG puede repartir instancias entre zonas de una misma región.
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Regla permitir-ssh-icmp-net2-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Reglas de firewall > Crear:
+  - Nombre: permitir-ssh-icmp-net2-ga110
+  - Red: net2-ga110
+  - Entrada, permitir, tcp:22 + icmp
+  - Origen: 0.0.0.0/0 (o TU_IP/32)
+  - Etiqueta destino: red2-vm
+
+  ./abrir_puerto.sh permitir-ssh-icmp-net2-ga110 tcp:22 red2-vm
+  # ICMP no encaja en el script; añadirlo en consola o:
+  gcloud compute firewall-rules update permitir-ssh-icmp-net2-ga110 \
+    --rules=tcp:22,icmp
+
+Nota 10 del PDF: la regla solo se aplica a instancias con esa etiqueta. Sin
+etiqueta, la regla no hace nada (error típico).
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Cinco MVs mvX-ga110
+--------------------------------------------------------------------------------
+CONSOLA: crear 5 MVs e2-micro, una por subred, imagen Debian/Ubuntu,
+etiqueta red2-vm. Si e2-micro no está disponible en us-east1-b, usar e2-small
+(notas 12 y 13 del PDF).
+
+  for i in 1 2 3 4 5; do
+    Z="us-east1-b"; [ $i -ge 3 ] && Z="us-east1-c"; [ $i -eq 5 ] && Z="us-west1-a"
+    SUB="subred1-ga110"; [ $i -eq 2 ] && SUB="subred2-ga110"; [ $i -eq 5 ] && SUB="subred3-ga110"
+    gcloud compute instances create mv$i-ga110 --zone=$Z --machine-type=e2-micro \
+      --image-family=debian-12 --image-project=debian-cloud \
+      --network=net2-ga110 --subnetwork=$SUB --tags=red2-vm --quiet
+  done
+
+  ./listar_maquinas.sh mv
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — DNS interno de cada red
+--------------------------------------------------------------------------------
+CONSOLA: VPC Network > Redes VPC > net2-ga110 > Detalles > "Servidor DNS interno".
+GCP ofrece un DNS interno (metadata server) que resuelve nombres de instancias
+dentro de la VPC.
+
+Dentro de mv1-ga110:
+  getent hosts mv2-ga110
+  ping -c 3 mv2-ga110
+
+Si no resuelve, revisar /etc/resolv.conf y que ambas MVs estén en la misma VPC.
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Conectividad desde mv1 a las demás
+--------------------------------------------------------------------------------
+Dentro de mv1-ga110:
+  for i in 2 3 4 5; do ping -c 2 mv$i-ga110; done
+  ssh mv2-ga110   # si la regla del apartado 5 permite 22 y hay claves
+
+Conclusión esperada: las MVs de la misma VPC se ven entre sí aunque estén en
+subredes o zonas distintas, siempre que el firewall lo permita.
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — MV servidorweb-ga110 + Apache + SSL
+--------------------------------------------------------------------------------
+  ./crear_debian_apache.sh servidorweb-ga110 us-central1-a
+Dentro:
+  sudo apt install -y apache2 ssl-cert
+  sudo a2enmod ssl
+  sudo a2ensite default-ssl
+  sudo systemctl reload apache2
+
+Abrir 443:
+  ./abrir_puerto.sh allow-https-ga110 tcp:443 http-server
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Eliminar instancia y conservar disco
+--------------------------------------------------------------------------------
+CONSOLA: Instancias > servidorweb-ga110 > Editar > "Eliminación automática de disco
+de arranque" → desmarcar. Luego borrar la instancia.
+
+  gcloud compute instances delete servidorweb-ga110 --zone=us-central1-a \
+    --keep-boot-disk --quiet
+
+VERIFICACIÓN: Compute Engine > Discos > sigue existiendo servidorweb-ga110.
+Esto permite crear una imagen afterwards (nota 23).
+
+--------------------------------------------------------------------------------
+ APARTADO 11 — Plantilla de instancia
+--------------------------------------------------------------------------------
+CONSOLA: Compute Engine > Plantillas de instancias > Crear:
+  - Nombre: plantilla-servidorweb-ga110
+  - Tipo: e2-micro (F1-micro si disponible)
+  - Imagen: Debian 12
+  - Disco: 10 GB pd-standard
+  - Etiquetas: http-server
+  - Firewall: allow-http, allow-https
+
+  gcloud compute instance-templates create plantilla-servidorweb-ga110 \
+    --machine-type=e2-micro --image-family=debian-12 --image-project=debian-cloud \
+    --boot-disk-size=10GB --tags=http-server --quiet
+
+--------------------------------------------------------------------------------
+ APARTADO 12 — Cluster administrado clusterweb-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Compute Engine > Grupos de instancias > Grupo administrado > Crear:
+  - Nombre: clusterweb-ga110
+  - Plantilla: plantilla-servidorweb-ga110
+  - Zona: us-central1-a (o multizona en us-central1)
+  - Nº de instancias: 3
+  - Autoescalado: activado, mín 1 / máx 5, métrica CPU 60%
+  - Crear.
+
+  gcloud compute instance-groups managed create clusterweb-ga110 \
+    --zone=us-central1-a --template=plantilla-servidorweb-ga110 --size=3
+  gcloud compute instance-groups managed set-autoscaling clusterweb-ga110 \
+    --zone=us-central1-a --max-num-replicas=5 --min-num-replicas=1 \
+    --target-cpu-utilization=0.6
+
+--------------------------------------------------------------------------------
+ APARTADO 13 — Comprobar acceso desde IP externa
+--------------------------------------------------------------------------------
+  gcloud compute instance-groups managed list-instances clusterweb-ga110 \
+    --zone=us-central1-a
+  curl http://<IP_DE_UNA_INSTANCIA>
+
+Si queremos una única IP de entrada, crear un balanceador de carga delante:
+  Compute Engine > Balanceo de carga > Crear balanceador HTTP(S).
+
+--------------------------------------------------------------------------------
+ LIMPIEZA (importante: los MIG se autorecrean, borrar el grupo primero)
+--------------------------------------------------------------------------------
+  gcloud compute instance-groups managed delete clusterweb-ga110 --zone=us-central1-a --quiet
+  gcloud compute instance-templates delete plantilla-servidorweb-ga110 --quiet
+  for i in 1 2 3 4 5; do
+    gcloud compute instances delete mv$i-ga110 --zone=<su-zona> --quiet 2>/dev/null || true
+  done
+  gcloud compute disks delete servidorweb-ga110 --zone=us-central1-a --quiet 2>/dev/null || true
+  ./borrar_maquina.sh servidor-ga110 us-central1-a -y
+  ./cerrar_puerto.sh permitir-ssh-icmp-net2-ga110 -y
+  ./cerrar_puerto.sh allow-http-ga110 -y
+  ./cerrar_puerto.sh allow-https-ga110 -y
+  for s in subred1-ga110 subred2-ga110 subred3-ga110; do
+    gcloud compute networks subnets delete $s --region=<su-region> --quiet 2>/dev/null || true
+  done
+  gcloud compute networks delete net2-ga110 --quiet
+  gcloud compute networks delete net-ga110 --quiet
+  ./resumen_proyecto.sh

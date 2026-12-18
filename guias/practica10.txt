@@ -1,0 +1,250 @@
+================================================================================
+ PRÁCTICA 10 — ELASTIC CLOUD, ANSIBLE, TERRAFORM Y FILEBEAT
+ (Fuente: ~/ARSO/Pratica_10_2026-27.pdf)
+================================================================================
+
+OBJETIVO
+--------
+Suscribirse a Elastic Cloud, crear un despliegue de Observability, aprovisionar
+una MV con Terraform, configurar Filebeat con Ansible y enviar logs a Kibana.
+
+NOMBRES (login = ga110)
+-----------------------
+  MV:            terraform-ga110
+  directorio:    /home/ga110/ansible
+  despliegue:    Elastic Observability ( Elastic Cloud )
+  receta:        principal.yml (Ansible)
+  índice:        filebeat-ga110-*
+  alerta:        DoS detectado
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Suscripción a Elastic Cloud
+--------------------------------------------------------------------------------
+CONSOLA: https://cloud.elastic.co/registration → "Start free trial".
+Elegir proveedor GCP y región us-central1. Crear cuenta.
+
+NOTA IMPORTANTE DE COSTE: Elastic Cloud tiene periodo de prueba; hay que
+cancelar el despliegue al terminar (apartado de limpieza). No dejar tarjeta
+activa sin vigilar.
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Despliegue Elastic Observability
+--------------------------------------------------------------------------------
+CONSOLA: Elastic Cloud > Create deployment > "Elastic Observability".
+  - Nombre: observabilidad-ga110
+  - Tamaño: 1 GB RAM / 1 AZ (el más pequeño)
+  - Región: GCP us-central1
+  - Crear.
+
+Guardar tres datos que se usarán después:
+  - Kibana endpoint:   https://<id>.us-central1.gcp.cloud.es.io:9243
+  - Elasticsearch endpoint: https://<id>.us-central1.gcp.cloud.es.io:9243
+  - API key / usuario elastic + password.
+
+DESDE EL LAB: no introducir credenciales reales de la cuenta institucional.
+Usar las del labouratorio y no versionarlas (añadir a .gitignore).
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — MV terraform-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Ubuntu 22.04, e2-small, 20 GB, us-central1-a, etiqueta linux-ssh.
+
+  cd ~/ARSO/LockIn
+  ./crear_ubuntu_base.sh terraform-ga110 us-central1-a
+  ./abrir_puerto.sh allow-ssh-ga110 tcp:22 linux-ssh
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Instalar Terraform y crear la receta
+--------------------------------------------------------------------------------
+Dentro de terraform-ga110:
+  sudo apt update && sudo apt install -y wget unzip curl python3-pip git
+  wget -O /tmp/terraform.zip https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip
+  sudo unzip /tmp/terraform.zip -d /usr/local/bin
+  terraform version
+
+Crear /home/ga110/terraform-ga110/main.tf (receta que aprovisiona la MV):
+
+  terraform {
+    required_providers {
+      google = { source = "hashicorp/google", version = "~> 5.0" }
+    }
+  }
+  provider "google" {
+    project = "arso-lab-ga110-2"
+    region  = "us-central1"
+  }
+  resource "google_compute_instance" "terraform_ga110" {
+    name         = "terraform-ga110"
+    machine_type = "e2-small"
+    zone         = "us-central1-a"
+    boot_disk {
+      initialize_params {
+        image = "ubuntu-os-cloud/ubuntu-2204-lts"
+        size  = 20
+      }
+    }
+    network_interface {
+      network = "default"
+      access_config {}
+    }
+    tags = ["linux-ssh"]
+  }
+
+  cd /home/ga110/terraform-ga110
+  terraform init
+  terraform validate
+  terraform plan     # SIEMPRE revisar el plan antes del apply
+
+OJO: en el laboratorio NO ejecutar `terraform apply` sin confirmación, porque
+crearía una MV (coste). El enunciado pide "crear la receta", no necesariamente
+aplicarla. Si el profesor pide aplicarla, se hace y se destruye al final con
+`terraform destroy`.
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Ficheros en /home/ga110/ansible
+--------------------------------------------------------------------------------
+Dentro de terraform-ga110:
+  sudo mkdir -p /home/ga110/ansible
+  sudo chown -R ga110:ga110 /home/ga110/ansible
+  cd /home/ga110/ansible
+
+  sudo apt install -y ansible
+
+  nano hosts:
+  [servidores]
+  localhost ansible_connection=local
+
+Crear principal.yml que instala y configura Filebeat (apartado 6).
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Playbook de Ansible para Filebeat
+--------------------------------------------------------------------------------
+/home/ga110/ansible/principal.yml:
+
+  ---
+  - name: Instalar y configurar Filebeat
+    hosts: servidores
+    become: yes
+    vars:
+      elastic_endpoint: "https://<ID>.us-central1.gcp.cloud.es.io:9243"
+      elastic_user: "elastic"
+      elastic_password: "CAMBIAR"     # no versionar la real
+    tasks:
+      - name: Añadir repositorio de Elastic
+        apt:
+          deb_repo: "https://artifacts.elastic.co/packages/8.x/apt"
+          state: present
+      - name: Instalar Filebeat
+        apt:
+          name: filebeat
+          state: latest
+          update_cache: yes
+      - name: Configurar salida a Elasticsearch
+        copy:
+          dest: /etc/filebeat/filebeat.yml
+          content: |
+            output.elasticsearch:
+              hosts: ["{{ elastic_endpoint }}"]
+              username: "{{ elastic_user }}"
+              password: "{{ elastic_password }}"
+            setup.kibana:
+              host: "{{ elastic_endpoint }}"
+            filebeat.inputs:
+              - type: filestream
+                enabled: true
+                paths:
+                  - /var/log/apache2/*.log
+                  - /var/log/syslog
+      - name: Habilitar módulo de Apache
+        command: filebeat modules enable apache
+      - name: Configurar índice y arrancar
+        command: filebeat setup -e
+      - name: Arrancar Filebeat
+        service:
+          name: filebeat
+          state: started
+          enabled: yes
+
+Ejecutar:
+  cd /home/ga110/ansible
+  ansible-playbook -i hosts principal.yml
+
+NOTA: la contraseña real debe venir de un vault de Ansible o variable de entorno,
+no del fichero. `ansible-vault create secrets.yml`.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Generar logs y comprobar en Kibana
+--------------------------------------------------------------------------------
+Dentro de terraform-ga110:
+  sudo apt install -y apache2
+  for i in $(seq 1 20); do curl http://localhost/; done
+
+CONSOLA: Kibana > Analytics > Logs > seleccionar filebeat-ga110-*.
+Deben aparecer las peticiones HTTP generadas.
+
+Nota 6 del PDF: en el pod/apache hay que buscar httpd.conf para ver la ruta real
+del log. En Debian/Ubuntu la ruta es /var/log/apache2/access.log.
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Índices y dashboard (nota 9 del PDF)
+--------------------------------------------------------------------------------
+Kibana > Stack Management > Data Views > crear data view:
+  - Name: filebeat-ga110-*
+  - Time field: @timestamp
+
+Crear un dashboard sencillo con:
+  - Recuento de logs por hora
+  - Top IPs de origen
+  - Errores 4xx/5xx
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — anotar el esquema de logs (nota 10 del PDF)
+--------------------------------------------------------------------------------
+En Kibana > Analytics > Logs > "Infrastructure" se ve el esquema de campos:
+  @timestamp, message, log.file.path, host.name, event.dataset, apache.access...
+
+Sirve para luego crear alertas sobre campos concretos.
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Análisis de registros de Apache (notas 6 y 11)
+--------------------------------------------------------------------------------
+Habilitar el módulo de Apache en Filebeat:
+  sudo filebeat modules enable apache
+  sudo filebeat setup
+  sudo systemctl restart filebeat
+
+Comprobar en Kibana > Analytics > Logs que aparecen campos parseados como
+`apache.access.response_code` y `apache.access.remote_ip`.
+
+--------------------------------------------------------------------------------
+ APARTADO 11 — Alerta de ataque DoS
+--------------------------------------------------------------------------------
+Kibana > Alerts > Create rule > "Threshold":
+  - Index: filebeat-ga110-*
+  - Condition: count() > 100 en 1 minuto agrupado por client.ip
+  - Action: email / connector
+
+Probar con un pequeño bombardeo controlado:
+  sudo apt install -y apache2-utils
+  ab -n 200 -c 10 http://localhost/    # solo en el laboratorio
+
+La regla debe dispararse. Ajustar el umbral para no saturar.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  # 1) Elastic Cloud (mayor riesgo de coste)
+  CONSOLA: Elastic Cloud > Deployment observabilidad-ga110 > Delete deployment.
+  ¡Imprescindible! Cancelar antes de que acabe el free trial.
+
+  # 2) GCP
+  cd ~/ARSO/LockIn
+  ./borrar_maquina.sh terraform-ga110 us-central1-a -y
+  ./cerrar_puerto.sh allow-ssh-ga110 -y
+  # Si se aplicó Terraform:
+  # cd /home/ga110/terraform-ga110 && terraform destroy -auto-approve
+  ./resumen_proyecto.sh
+
+  # 3) Secretos
+  rm -f /home/ga110/ansible/secrets.yml  (o borrar el vault)
+  NO subir credenciales de Elastic al repo.

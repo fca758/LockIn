@@ -1,0 +1,244 @@
+================================================================================
+ PRÁCTICA 2 — IMPLEMENTACIÓN Y RESPALDO
+ (Fuente: ~/ARSO/Pratica_2_2026-27.pdf)
+ Relación directa con los bloques B03 y B04 ya ejecutados en ~/ARSO/Estudio
+================================================================================
+
+OBJETIVO
+--------
+Desplegar LAMP, tomar snapshot e imágenes, añadir volumen con montaje persistente,
+redimensionarlo, montar RAID 10 y crear credenciales de gestión remota.
+
+NOMBRES (login = ga110)
+-----------------------
+  MV:         servidor-ga110
+  volumen:    volumen-ga110
+  snapshot:   snapshot-servidor-ga110
+  imágenes:   imagen-servidor-ga110, imagen2-servidor-ga110
+  montaje:    /mnt/disks/mnt_dir
+  RAID 10:    /mnt/raid10 con vol1..vol4-ga110
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — MV Debian servidor-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Compute Engine > Crear instancia:
+  - Nombre: servidor-ga110
+  - Zona: us-central1-a
+  - Tipo: e2-micro
+  - Imagen: Debian GNU/Linux 12 (bookworm)
+  - Disco: 10 GB pd-standard
+  - Etiquetas: allow-ssh, http-server
+
+Script LockIn:
+  cd ~/ARSO/LockIn && ./crear_debian_base.sh servidor-ga110 us-central1-a
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Entorno LAMP
+--------------------------------------------------------------------------------
+Dentro de la VM:
+  sudo apt update
+  sudo apt install -y apache2 mariadb-server php php-mysql libapache2-mod-php
+  sudo systemctl enable --now apache2 mariadb
+  echo '<?php phpinfo(); ?>' | sudo tee /var/www/html/info.php
+
+Alternativa rápida con script LockIn (crea VM + Apache en un paso):
+  ./crear_debian_apache.sh servidor-ga110 us-central1-a
+
+Abrir puertos:
+  ./abrir_puerto.sh allow-http-ga110 tcp:80 http-server
+  ./abrir_puerto.sh allow-https-ga110 tcp:443 http-server
+
+VERIFICACIÓN: http://<IP>/ y http://<IP>/info.php deben responder.
+
+TOMA DE CONCIENCIA: mariadb root no tiene contraseña por defecto; en producción
+ejecutar `sudo mysql_secure_installation`. Para el examen basta con que el
+servicio esté activo.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Acceso remoto y configuración del servidor
+--------------------------------------------------------------------------------
+Desde tu equipo (o Cloud Shell):
+  gcloud compute ssh ga110@servidor-ga110 --zone=us-central1-a
+  # o con la clave del lab:
+  ssh -i ~/.ssh/ga110-ssh-key ga110@<IP_EXTERNA>
+
+Configura el sitio por defecto en /var/www/html/index.html con un título que
+identifique el ejercicio. Comprueba `systemctl status apache2`.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Snapshot de servidor-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Compute Engine > Discos > servidor-ga110 > Crear instantánea:
+  - Nombre: snapshot-servidor-ga110
+  - Zona: us-central1-a
+
+gcloud:
+  gcloud compute disks snapshot servidor-ga110 --zone=us-central1-a \
+    --snapshot-names=snapshot-servidor-ga110
+
+GOTCHA (ya sufrido en B04): si la consola creó una política automática
+`default-schedule-1`, quítala antes de borrar el disco:
+  gcloud compute disks remove-resource-policies servidor-ga110 \
+    --zone=us-central1-a --resource-policies=default-schedule-1
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Imagen desde el snapshot
+--------------------------------------------------------------------------------
+CONSOLA: Compute Engine > Imágenes > Crear imagen:
+  - Nombre: imagen-servidor-ga110
+  - Origen: instantánea snapshot-servidor-ga110
+
+gcloud:
+  gcloud compute images create imagen-servidor-ga110 \
+    --source-snapshot=snapshot-servidor-ga110
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Imagen directa desde la MV
+--------------------------------------------------------------------------------
+CONSOLA: Instancias > servidor-ga110 > Crear imagen:
+  - Nombre: imagen2-servidor-ga110
+
+gcloud:
+  gcloud compute images create imagen2-servidor-ga110 \
+    --source-instance=servidor-ga110 --source-instance-zone=us-central1-a
+
+DIFERENCIA PARA DEFENDER: la del apartado 5 parte de un snapshot (copia point-in-time
+del disco, se puede crear con la VM en marcha); la del 6 se crea directamente desde
+la instancia (GCP gestiona el proceso y conviene parar la VM para coherencia).
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Disco persistente volumen-ga110 de 20 GB
+--------------------------------------------------------------------------------
+CONSOLA: Discos > Crear disco:
+  - Nombre: volumen-ga110, 20 GB, pd-standard, us-central1-a
+Luego Instancias > servidor-ga110 > Editar > Adjuntar disco existente.
+
+Con LockIn:
+  ./crear_disco.sh volumen-ga110 20 us-central1-a
+  ./acoplar_disco.sh servidor-ga110 volumen-ga110 us-central1-a
+
+Dentro de la VM (usa by-id, NUNCA /dev/sdb):
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+  sudo mkfs.ext4 /dev/disk/by-id/google-volumen-ga110
+  sudo mkdir -p /mnt/disks/mnt_dir
+  sudo mount /dev/disk/by-id/google-volumen-ga110 /mnt/disks/mnt_dir
+  sudo chown -R ga110:ga110 /mnt/disks/mnt_dir
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Punto de montaje /mnt/disks/mnt_dir
+--------------------------------------------------------------------------------
+Ya creado arriba. Comprueba:
+  findmnt /mnt/disks/mnt_dir
+  df -h /mnt/disks/mnt_dir   # debe mostrar el disco de 20G, NO el root
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — Montaje automático (fstab por UUID)
+--------------------------------------------------------------------------------
+Dentro de la VM:
+  UUID=$(sudo blkid -s UUID -o value /dev/disk/by-id/google-volumen-ga110)
+  echo "UUID=$UUID /mnt/disks/mnt_dir ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+  sudo mount -a
+  findmnt --verify --verbose
+
+PRUEBA DE PERSISTENCIA: reinicia la VM y vuelve a hacer `findmnt`. Si el UUID
+cambió o el disco se desacopló, `nofail` evita que la MV no arranque.
+
+TRAMPA: si hacemos snapshot/imagen con esta línea en fstab, la nueva MV puede
+intentar montar un disco que no existe. Por eso `nofail` es obligatorio.
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Comprobar tamaño y redimensionar
+--------------------------------------------------------------------------------
+  df -h /mnt/disks/mnt_dir
+  sudo lsblk
+
+Redimensionar de 20 a 40 GB:
+CONSOLA: Discos > volumen-ga110 > Editar tamaño > 40 GB (con la VM en marcha
+se permite crecimiento en caliente).
+  gcloud compute disks resize volumen-ga110 --zone=us-central1-a --size=40GB
+
+Dentro de la VM:
+  sudo resize2fs /dev/disk/by-id/google-volumen-ga110
+  df -h /mnt/disks/mnt_dir   # ~39G
+
+Para particiones: `sudo growpart /dev/sdb 1` antes de resize2fs.
+
+--------------------------------------------------------------------------------
+ APARTADO 11 — RAID 10 sobre el volumen
+--------------------------------------------------------------------------------
+Necesitamos 4 discos nuevos de 10 GB: vol1-ga110 ... vol4-ga110.
+
+  for i in 1 2 3 4; do ./crear_disco.sh vol${i}-ga110 10 us-central1-a; done
+
+CON LockIn (acopla, instala mdadm, crea /dev/md0, formatea, monta y deja
+persistente mdadm.conf + fstab):
+
+  ./montar_raid10.sh servidor-ga110 /mnt/raid10 \
+      vol1-ga110 vol2-ga110 vol3-ga110 vol4-ga110 us-central1-a
+
+VERIFICACIÓN:
+  cat /proc/mdstat          # md0, raid10, 4 devices
+  sudo mdadm --detail /dev/md0
+  df -h /mnt/raid10         # ~29G (10G*4/2)
+
+CAPACIDAD: RAID 10 = mirror + striping; aprovecha la mitad del espacio total
+pero aguanta la pérdida de hasta un disco por cada par.
+
+--------------------------------------------------------------------------------
+ APARTADO 12 — Credenciales para gestión remota (IAM)
+--------------------------------------------------------------------------------
+CONSOLA: IAM y administración > Cuentas de servicio > Crear cuenta de servicio:
+  - Nombre: gestion-remota-ga110
+  - Rol: Compute Admin (o Editor para el lab)
+  - Crear clave JSON y descargarla.
+
+gcloud (SOLO si el enunciado pide practicar IAM; en nuestro lab ya está hecho
+ manualmente y no debe repetirse):
+  gcloud iam service-accounts create gestion-remota-ga110
+  gcloud projects add-iam-policy-binding arso-lab-ga110-2 \
+    --member=serviceAccount:gestion-remota-ga110@arso-lab-ga110-2.iam.gserviceaccount.com \
+    --role=roles/compute.admin
+  gcloud iam service-accounts keys create ~/gestion-ga110.json \
+    --iam-account=gestion-remota-ga110@arso-lab-ga110-2.iam.gserviceaccount.com
+  gcloud auth activate-service-account --key-file=~/gestion-ga110.json
+
+Script LockIn (propietario del proyecto):
+  ./anadir_propietario_proyecto.sh gauteri040104@gmail.com
+
+PRECAUCIÓN: no versionar el JSON. Añadir *.json al .gitignore.
+
+--------------------------------------------------------------------------------
+ APARTADO 13 — Script local de gestión (desde tu equipo)
+--------------------------------------------------------------------------------
+Crea ~/ARSO/LockIn/gestion_remota_ga110.sh:
+
+  #!/usr/bin/env bash
+  export GOOGLE_APPLICATION_CREDENTIALS=$HOME/gestion-ga110.json
+  gcloud config set project arso-lab-ga110-2
+  gcloud compute instances list --format='table(name,status)'
+
+  # arranque/parada rápida
+  case "${1:-}" in
+    start) gcloud compute instances start servidor-ga110 --zone=us-central1-a ;;
+    stop)  gcloud compute instances stop  servidor-ga110 --zone=us-central1-a ;;
+  esac
+
+Dar permisos: chmod +x gestion_remota_ga110.sh
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  cd ~/ARSO/LockIn
+  gcloud compute disks remove-resource-policies servidor-ga110 \
+    --zone=us-central1-a --resource-policies=default-schedule-1 2>/dev/null || true
+  for d in vol1-ga110 vol2-ga110 vol3-ga110 vol4-ga110 volumen-ga110; do
+    ./desacoplar_disco.sh servidor-ga110 $d us-central1-a
+    gcloud compute disks delete $d --zone=us-central1-a --quiet
+  done
+  gcloud compute images delete imagen-servidor-ga110 --quiet
+  gcloud compute images delete imagen2-servidor-ga110 --quiet
+  gcloud compute snapshots delete snapshot-servidor-ga110 --quiet
+  ./borrar_maquina.sh servidor-ga110 us-central1-a -y
+  ./cerrar_puerto.sh allow-http-ga110 -y
+  ./cerrar_puerto.sh allow-https-ga110 -y
+  ./resumen_proyecto.sh

@@ -1,0 +1,208 @@
+================================================================================
+ PRÁCTICA 1 — DESPLIEGUE Y GESTIÓN
+ (Fuente: ~/ARSO/Practica_1 (1).pdf)
+================================================================================
+
+OBJETIVO
+--------
+Crear una red privada con subred, grupos de seguridad, una MV Windows Server, una
+MV Ubuntu con usuario gerente y shellinabox, una clave SSH, una imagen y una
+configuración de apagado automático para ahorrar coste.
+
+NOMBRES DEL ENUNCIADO (sustituye `login` por tu id UAL; aquí usamos ga110)
+-------------------------------------------------------------------------
+  red:            net-ga110
+  subred:         subnet-ga110
+  grupo RDP:      acceso-escritorio-remoto-ga110
+  grupo SSH:      acceso-ssh-ga110
+  MV Windows:     mv-wp1-ga110
+  MV Linux 1:     mv-p1-ga110
+  MV Linux 2:     mv-p2-ga110
+  clave:          usuario-ubuntu-ga110.pem
+  imagen:         mi-imagen-ga110
+  usuario extra:  gerente
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Red privada net-ga110 con subred subnet-ga110
+--------------------------------------------------------------------------------
+CONSOLA: VPC Network > Redes VPC > Crear red VPC.
+  - Nombre: net-ga110
+  - Modo: personalizado (custom)
+  - Subred: subnet-ga110, región us-central1, rango 10.10.1.0/24
+  - MTU: 1460 (recomendado en GCP)
+  - Guardar.
+
+EQUIVALENTE gcloud:
+  gcloud compute networks create net-ga110 --subnet-mode=custom --mtu=1460
+  gcloud compute networks subnets create subnet-ga110 \
+    --network=net-ga110 --region=us-central1 --range=10.10.1.0/24
+
+¿POR QUÉ modo personalizado? Porque el enunciado pide controlar la subred y luego
+distinguir tráfico por grupos de seguridad. En modo automático GCP crea subredes
+en todas las regiones y no tiene gracia para este ejercicio.
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Grupo de seguridad RDP (acceso-escritorio-remoto-ga110)
+--------------------------------------------------------------------------------
+CONSOLA: VPC Network > Reglas de firewall > Crear regla.
+  - Nombre: acceso-escritorio-remoto-ga110
+  - Red: net-ga110
+  - Dirección: entrada (INGRESS)
+  - Acción: permitir
+  - Protocolos y puertos: tcp:3389
+  - Rango de orígenes: 0.0.0.0/0  (¡ver nota de riesgo!)
+  - Etiquetas de destino: windows-server
+
+gcloud:
+  gcloud compute firewall-rules create acceso-escritorio-remoto-ga110 \
+    --network=net-ga110 --direction=INGRESS --action=ALLOW \
+    --rules=tcp:3389 --source-ranges=0.0.0.0/0 --target-tags=windows-server
+
+RIESGO QUE PIDEN COMENTAR: dejar 3389 abierto a todo Internet expone escritorio
+remoto a fuerza bruta. En producción se limitaría a la IP del administrador
+(ej. TU_IP/32) o se pondría detrás de VPN/Bastion. En el lab se acepta para
+poder conectarse; menciónalo explícitamente en la defensa.
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — MV Windows Server mv-wp1-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Compute Engine > Instancias > Crear.
+  - Nombre: mv-wp1-ga110
+  - Región/Zona: us-central1 / us-central1-a
+  - Tipo: e2-medium (Windows no cabe bien en e2-micro)
+  - Imagen: Windows Server 2022 Datacenter
+  - Disco de arranque: 50 GB
+  - Red: net-ga110 / subnet-ga110
+  - Etiquetas: windows-server
+  - Crear.
+
+Si no puedes conectar por RDP desde tu sistema, el propio enunciado permite
+usar el puerto serial: Compute Engine > Instancias > mv-wp1-ga110 > Ver detalles
+> Consola serial. Ahí puedes crear el usuario y activar RDP.
+
+VERIFICACIÓN: desde el navegador, `RDP <IP_EXTERNA>` o consola serial; comprueba
+que el firewall permite 3389 (apartado 2).
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Grupo de seguridad SSH acceso-ssh-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Reglas de firewall > Crear regla.
+  - Nombre: acceso-ssh-ga110
+  - Red: net-ga110
+  - Entrada, permitir, tcp:22
+  - Origen: 0.0.0.0/0 (en lab; en producción tu IP/32)
+  - Etiquetas de destino: linux-ssh
+
+gcloud:
+  gcloud compute firewall-rules create acceso-ssh-ga110 \
+    --network=net-ga110 --direction=INGRESS --action=ALLOW \
+    --rules=tcp:22 --source-ranges=0.0.0.0/0 --target-tags=linux-ssh
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Par de claves usuario-ubuntu-ga110.pem
+--------------------------------------------------------------------------------
+El enunciado pide un `.pem` (formato típico de AWS/OpenSSH para descargar).
+En GCP equivaldría a una clave SSH editable:
+
+CONSOLA: Compute Engine > Metadatos > Claves SSH > Editar > Agregar elemento.
+Pega la clave pública (ssh-rsa o ssh-ed25519). La privada se queda en tu equipo.
+
+Si quieres el fichero .pem real para el entorno del enunciado, en Cloud Shell:
+  ssh-keygen -t rsa -b 4096 -f usuario-ubuntu-ga110.pem -N ''
+  chmod 600 usuario-ubuntu-ga110.pem
+  cat usuario-ubuntu-ga110.pem.pub   # <- pegar en Metadatos > Claves SSH
+
+Conectar:
+  ssh -i usuario-ubuntu-ga110.pem ubuntu@<IP_EXTERNA>
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Usuario gerente en mv-p1-ga110
+--------------------------------------------------------------------------------
+Primero crea mv-p1-ga110 (ver apartado 7 con el mismo patrón: Ubuntu 22.04,
+net-ga110, tag linux-ssh).
+
+Dentro de la VM:
+  sudo adduser gerente
+  sudo usermod -aG sudo gerente
+  ssh-keygen -t rsa -b 4096 -f /home/gerente/.ssh/id_rsa -N '' -C gerente
+  sudo chown -R gerente:gerente /home/gerente/.ssh
+  cat /home/gerente/.ssh/id_rsa.pub   # copiar a Metadatos > Claves SSH
+
+PRUEBA: desde tu equipo, `ssh -i gerente.key gerente@<IP_mv-p1>` y `sudo whoami`
+debe devolver root.
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Segunda MV Linux mv-p2-ga110 + shellinabox
+--------------------------------------------------------------------------------
+CONSOLA: crear mv-p2-ga110 (Ubuntu 22.04, e2-micro, 10 GB, net-ga110, tag linux-ssh).
+
+Dentro de mv-p2-ga110:
+  sudo apt update
+  sudo apt install -y shellinabox
+  sudo systemctl enable --now shellinabox
+
+CONFIGURACIÓN CLAVE (trampa del enunciado): desactivar SSL y reiniciar.
+  sudo nano /etc/default/shellinabox
+  dejar: SHELLINABOX_ARGS="--no-beep --disable-ssl"
+  NO pasar --port=4200: el puerto ya viene fijado por SHELLINABOX_PORT=4200.
+  sudo systemctl restart shellinabox
+
+Abrir puerto 4200 con el script de LockIn:
+  cd ~/ARSO/LockIn
+  ./abrir_puerto.sh allow-shellinabox-ga110 tcp:4200 linux-ssh
+
+PRUEBA: navegar a http://<IP_mv-p2>:4200 y entrar con gerente (shellinabox usa
+PAM; si el usuario ga110 no tiene contraseña, entra con gerente o ponle una con
+`sudo passwd ga110`).
+
+NOTA de terminal: si dentro de shellinabox sale `Error opening terminal: xterm-kitty`:
+  sudo apt install -y ncurses-term
+  export TERM=xterm-256color
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Imagen mi-imagen-ga110 desde mv-p2-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Compute Engine > Instancias > mv-p2-ga110 > Crear imagen.
+  - Nombre: mi-imagen-ga110
+  - Ubicación: multirregional o us-central1
+  - Crear.
+
+gcloud:
+  gcloud compute instances stop mv-p2-ga110 --zone=us-central1-a
+  gcloud compute images create mi-imagen-ga110 \
+    --source-instance=mv-p2-ga110 --source-instance-zone=us-central1-a
+
+Después puedes crear una MV nueva a partir de esa imagen para verificar que
+shellinabox sigue instalado.
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — Optimización de costes (apagado automático)
+--------------------------------------------------------------------------------
+El enunciado pide comentar/plantear una estrategia. La que venimos usando:
+
+CONSOLA: Compute Engine > Instancias > mv-p1-ga110 > Editar > Programación
+> Apagar automáticamente a una hora (ej. 20:00, zona Europe/Madrid).
+
+Equivalente con cron dentro de la VM:
+  sudo crontab -e
+  0 20 * * * /usr/bin/gcloud compute instances stop mv-p1-ga110 --zone=us-central1-a
+
+O con Cloud Scheduler + función, si piden "sin entrar en la VM".
+
+JUSTIFICACIÓN: una e2-micro apagada no genera coste de cómputo (sí de disco),
+clave para no agotar el crédito del Free Trial antes del examen.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  cd ~/ARSO/LockIn
+  ./borrar_maquina.sh mv-wp1-ga110 us-central1-a -y
+  ./borrar_maquina.sh mv-p1-ga110  us-central1-a -y
+  ./borrar_maquina.sh mv-p2-ga110  us-central1-a -y
+  gcloud compute images delete mi-imagen-ga110 --quiet
+  ./cerrar_puerto.sh acceso-escritorio-remoto-ga110 -y
+  ./cerrar_puerto.sh acceso-ssh-ga110 -y
+  ./cerrar_puerto.sh allow-shellinabox-ga110 -y
+  gcloud compute networks subnets delete subnet-ga110 --region=us-central1 --quiet
+  gcloud compute networks delete net-ga110 --quiet
+  ./resumen_proyecto.sh   # debe quedar sin VMs ni IPs

@@ -1,0 +1,56 @@
+================================================================================
+ LockIn — Guías paso a paso de las Prácticas P1..P10 (ARSO 2026/27)
+ Rama: lab/auto-scripts
+================================================================================
+
+ÍNDICE
+------
+  guias/practica01.txt   P1 — Despliegue y gestión (red, MVs, SSH, imagen, coste)
+  guias/practica02.txt   P2 — Implementación y respaldo (LAMP, snapshot, imagen, volumen, RAID 10, IAM)
+  guias/practica03.txt   P3 — Usuarios, cuotas, shellinabox, backup/cron, VPN, RAID 5
+  guias/practica04.txt   P4 — Mikrotik, rutas y DMZ básica
+  guias/practica05.txt   P5 — Segmentación, nmap, DMZ y endurecimiento
+  guias/practica06.txt   P6 — Redes, rutas, DNS y MIG (cluster web)
+  guias/practica07.txt   P7 — Docker Swarm + SSHFS + volúmenes compartidos
+  guias/practica08.txt   P8 — Contenedores, Artifact Registry, Cloud Run y GKE
+  guias/practica09.txt   P9 — Kubernetes PV, serverless, correo y LDAP
+  guias/practica10.txt   P10 — Elastic Cloud, Ansible, Terraform y Filebeat
+
+CONVENCIONES
+------------
+- Sustituye siempre `login` por tu identificador UAL (en nuestro lab: ga110).
+- Zona por defecto del laboratorio: us-central1-a  (región us-central1).
+- Cuenta de facturación del lab: 01CC01-5750A5-8611A1 (enlazada ya desde consola).
+- Proyecto del lab: arso-lab-ga110-2.
+- Profesor simulado: gauteri040104@gmail.com (roles/owner). NO tocar al real hasta el examen.
+- Perfil gcloud activo: [lab] (gauteri0304@gmail.com). Nunca usar el perfil default.
+- Todo lo que se crea se borra al terminar la práctica (coste objetivo 0 €).
+- Priorizar consola web de GCP; terminal/Cloud Shell solo para SSH y comandos internos.
+- Los scripts `.sh` de LockIn son de ejecución inmediata. Antes de usarlos,
+  revisa los valores duros (zona europe-southwest1-b) y cámbialos por los del enunciado.
+
+ESTADO DE LOS SCRIPTS DE LockIn (analizados 21)
+-----------------------------------------------
+Listos para usar con zona explícita (pasar 3er/2º argumento):
+  abrir_puerto.sh, cerrar_puerto.sh, crear_debian_base.sh, crear_debian_apache.sh,
+  crear_ubuntu_base.sh, crear_ubuntu_docker.sh, crear_disco.sh,
+  acoplar_disco.sh, desacoplar_disco.sh, montar_raid5.sh, montar_raid10.sh,
+  instalar_docker.sh, ssh_vm.sh, start_stop_vm.sh, ip_maquina.sh,
+  listar_maquinas.sh, serial_log.sh, borrar_maquina.sh,
+  habilitar_ssh_por_contrasena.sh, anadir_propietario_proyecto.sh, resumen_proyecto.sh
+
+Mejoras previstas en esta rama (se irán añadiendo):
+  - parametrización vía flags con zona por defecto us-central1-a
+  - dry-run por defecto en scripts creativos/destructivos
+  - scripts nuevos para LVM, cuotas/backup, snapshot/imagen, proyecto/IAM y B07..B10
+
+USO RÁPIDO DE LOS SCRIPTS EXISTENTES
+------------------------------------
+  cd ~/ARSO/LockIn
+  ./crear_debian_base.sh servidor-ga110 us-central1-a
+  ./crear_disco.sh vol-ga110 20 us-central1-a
+  ./acoplar_disco.sh servidor-ga110 vol-ga110 us-central1-a
+  ./montar_raid5.sh servidor-ga110 /mnt/raid5 vol-a vol-b vol-c us-central1-a
+  ./abrir_puerto.sh allow-http-ga110 tcp:80 http-server
+  ./resumen_proyecto.sh
+  ./borrar_maquina.sh servidor-ga110 us-central1-a -y

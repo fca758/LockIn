@@ -1,0 +1,201 @@
+================================================================================
+ PRÁCTICA 7 — DOCKER SWARM + SSHFS + VOLÚMENES COMPARTIDOS
+ (Fuente: ~/ARSO/Pratica_7_2026-27.pdf)
+================================================================================
+
+OBJETIVO
+--------
+Crear un clúster Docker Swarm con almacenamiento compartido mediante SSHFS para
+que varios servicios web usen el mismo volumen.
+
+NOMBRES (login = ga110)
+-----------------------
+  MV storage:     docker-ga110
+  volumen cloud:  voldocker-ga110 (10 GB)
+  directorio:     /home/ga110/ga110  (enunciado /home/ubuntu/login)
+  Terraform dir:  /home/ga110/ga110/Terraform
+  vol docker:     sshvolumen-ga110 (en nodo1)
+  MVs nodo:       nodo1-ga110, nodo2-ga110, nodo3-ga110, nodo4-ga110
+  contenedores:   app-nodo1-ga110, app-cluster-ga110
+  servicios web:  ejemplo.com (varios puertos reasignados)
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — MV docker-ga110 + volumen voldocker-ga110
+--------------------------------------------------------------------------------
+CONSOLA: Ubuntu 22.04, e2-medium (Docker + SSHFS), 10 GB, us-central1-a.
+
+  ./crear_ubuntu_docker.sh docker-ga110 us-central1-a
+  ./crear_disco.sh voldocker-ga110 10 us-central1-a
+  ./acoplar_disco.sh docker-ga110 voldocker-ga110 us-central1-a
+
+Dentro de docker-ga110:
+  sudo mkfs.ext4 /dev/disk/by-id/google-voldocker-ga110
+  sudo mkdir -p /home/ga110/ga110
+  sudo mount /dev/disk/by-id/google-voldocker-ga110 /home/ga110/ga110
+  UUID=$(sudo blkid -s UUID -o value /dev/disk/by-id/google-voldocker-ga110)
+  echo "UUID=$UUID /home/ga110/ga110 ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+  sudo mount -a
+
+  sudo apt update && sudo apt install -y sshfs
+  docker plugin install vieux/sshfs DEBUG=1 sshkey.source=/home/ga110/.ssh/ || true
+  docker plugin ls      # comprobación nota 8
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Copiar script de creación al directorio del enunciado
+--------------------------------------------------------------------------------
+El PDF pide copiar "el script utilizado en el paso 1" en /home/ga110/ga110.
+Copiamos el propio script de LockIn como documentación del despliegue:
+
+  cp ~/ARSO/LockIn/crear_ubuntu_docker.sh /home/ga110/ga110/ 2>/dev/null || \
+  gcloud compute scp ~/ARSO/LockIn/crear_ubuntu_docker.sh \
+    ga110@docker-ga110:/home/ga110/ga110/ --zone=us-central1-a
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Directorio Terraform
+--------------------------------------------------------------------------------
+  sudo mkdir -p /home/ga110/ga110/Terraform
+  sudo chown -R ga110:ga110 /home/ga110/ga110
+  ls -ld /home/ga110/ga110/Terraform
+
+Aunque después usemos gcloud en lugar de Terraform, el directorio se crea
+porque el enunciado lo pide (y luego P10 usa terraform de verdad).
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Verificar sudo sin contraseña
+--------------------------------------------------------------------------------
+Nota 7 del PDF: "Verifica que el usuario puede ejecutar sudo ls / sin contraseña".
+
+  echo 'ga110 ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/ga110
+  sudo ls /     # no debe pedir contraseña
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Volumen docker sshvolumen-ga110 en nodo1
+--------------------------------------------------------------------------------
+Crear nodo1 con Docker:
+  ./crear_ubuntu_docker.sh nodo1-ga110 us-central1-a
+
+Crear volumen compartido mediante el plugin vieux/sshfs:
+  docker volume create --driver vieux/sshfs \
+    -o sshcmd=ga110@<IP_INTERNA_DOCKER>:/home/ga110/ga110 \
+    -o allow_other \
+    -o identityfile=/home/ga110/.ssh/id_rsa \
+    sshvolumen-ga110
+
+  docker volume ls | grep sshvolumen-ga110
+
+¿POR QUÉ SSHFS y no un disco compartido? GCP no permite acoplar un mismo disco
+a varias VMs en modo rw. SSHFS monta por red un directorio exportado vía SSH,
+permitiendo que todos los nodos vean el mismo contenido.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Contenedor app-nodo1-ga110
+--------------------------------------------------------------------------------
+Dentro de nodo1-ga110:
+  docker run -d --name app-nodo1-ga110 \
+    -v sshvolumen-ga110:/usr/share/nginx/html \
+    -p 8081:80 nginx
+  curl http://localhost:8081
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Clientes del almacenamiento
+--------------------------------------------------------------------------------
+Crear nodo2, nodo3, nodo4:
+  for i in 2 3 4; do ./crear_ubuntu_docker.sh nodo$i-ga110 us-central1-a; done
+
+Instalar sshfs en cada uno y montar el directorio:
+  sudo apt install -y sshfs
+  mkdir -p /mnt/compartido-ga110
+  sshfs ga110@<IP_DOCKER>:/home/ga110/ga110 /mnt/compartido-ga110 \
+    -o allow_other -o IdentityFile=/home/ga110/.ssh/id_rsa
+
+Comprobar desde nodo2 que ve los ficheros creados en nodo1.
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Inicializar Swarm y desplegar app-cluster-ga110
+--------------------------------------------------------------------------------
+En docker-ga110 (leader, nota 9):
+  docker swarm init --advertise-addr <IP_INTERNA_DOCKER>
+Copiar el token que imprime.
+
+En nodo1..nodo4:
+  docker swarm join --token <TOKEN> <IP_DOCKER>:2377
+
+En el leader:
+  docker node ls     # 5 nodos, uno con *, leader
+
+Desplegar el servicio con 5 réplicas y publicar 80 en nodo2:
+  docker service create --name app-cluster-ga110 \
+    --replicas 5 \
+    --mount type=volume,source=sshvolumen-ga110,target=/usr/share/nginx/html \
+    -p 8080:80 nginx
+
+  docker service ls
+  docker service ps app-cluster-ga110
+
+Nota 10 del PDF: se permite reasignar puertos de otros apartados. Aquí 8080.
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — Páginas web de ejemplo.com
+--------------------------------------------------------------------------------
+Dentro del volumen compartido, crear 5 index.html distintos (uno por empresa
+o sección). Como el volumen es compartido, TODOS los servicios verán lo mismo.
+
+Para tener páginas distintas por réplica, usar volúmenes distintos por servicio
+o plantillas con variables. El enunciado permite simplificar con un único
+index.html.
+
+  echo '<h1>ejemplo.com — ga110</h1>' | sudo tee /home/ga110/ga110/index.html
+
+PROBAR: http://<IP_CUALQUIER_NODO>:8080 debe mostrar la página.
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Servicio web en el clúster Swarm
+--------------------------------------------------------------------------------
+Nota 11: se recomienda docker-compose con volúmenes sshfs. Crear
+/home/ga110/ga110/docker-stack.yml:
+
+  version: '3.8'
+  services:
+    web:
+      image: nginx
+      volumes:
+        - sshvolumen-ga110:/usr/share/nginx/html
+      ports:
+        - "8080:80"
+      deploy:
+        replicas: 5
+  volumes:
+    sshvolumen-ga110:
+      driver: vieux/sshfs
+      driver_opts:
+        sshcmd: ga110@<IP_DOCKER>:/home/ga110/ga110
+        allow_other: ""
+
+  docker stack deploy -c docker-stack.yml ejemplo-ga110
+
+Verificar:
+  docker stack services ejemplo-ga110
+  curl http://<IP_NODO>:8080
+
+Notas 12 y 13: se permiten reasignaciones de puertos (443, 3389, 8080) o
+detener contenedores de apartados anteriores si hay conflicto.
+
+--------------------------------------------------------------------------------
+ LIMPIEZA
+--------------------------------------------------------------------------------
+  # dentro de cada nodo
+  docker service rm app-cluster-ga110 2>/dev/null || true
+  docker stack rm ejemplo-ga110 2>/dev/null || true
+  docker swarm leave -f 2>/dev/null || true
+
+  cd ~/ARSO/LockIn
+  for i in 1 2 3 4; do ./borrar_maquina.sh nodo$i-ga110 us-central1-a -y; done
+  ./desacoplar_disco.sh docker-ga110 voldocker-ga110 us-central1-a
+  gcloud compute disks delete voldocker-ga110 --zone=us-central1-a --quiet
+  ./borrar_maquina.sh docker-ga110 us-central1-a -y
+  ./cerrar_puerto.sh allow-ssh-ga110 -y
+  ./cerrar_puerto.sh allow-http-ga110 -y
+  ./resumen_proyecto.sh
+
+NOTA DE COSTE: esta práctica crea 5 VMs. Borrarlas todas al terminar es
+obligatorio para no agotar el crédito antes del examen.

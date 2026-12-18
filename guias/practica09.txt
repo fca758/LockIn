@@ -1,0 +1,250 @@
+================================================================================
+ PRÁCTICA 9 — KUBERNETES PV, SERVERLESS, CORREO Y LDAP
+ (Fuente: ~/ARSO/Pratica_9_2026-27.pdf)
+================================================================================
+
+OBJETIVO
+--------
+Trabajar con volúmenes persistentes en GKE, migrar a aprovisionamiento dinámico,
+desplegar blogs/servidores de correo y LDAP como contenedores.
+
+NOMBRES (login = ga110)
+-----------------------
+  clúster:        ga110-cluster-estandar
+  pods/servicios: nginx-ga110, blogserver-ga110, mailserver-ga110, ldap-ga110
+  disco:          nginx-disk
+  imágenes:       blogserver-ga110, mailserver-ga110 (Artifact Registry)
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Clúster estándar
+--------------------------------------------------------------------------------
+CONSOLA: GKE > Clústeres > Crear > Standard > ga110-cluster-estandar, 3 nodos.
+
+  gcloud container clusters create ga110-cluster-estandar \
+    --zone=us-central1-a --num-nodes=3 --machine-type=e2-medium
+  gcloud container clusters get-credentials ga110-cluster-estandar --zone=us-central1-a
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Terminal de Cloud Shell y autenticación
+--------------------------------------------------------------------------------
+  gcloud auth list
+  kubectl config current-context
+  kubectl get nodes
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Pod nginx-ga110 con volúmenes propios
+--------------------------------------------------------------------------------
+El PDF indica que el pod está usando los PV del recurso creado. Desplegamos:
+
+  kubectl create deployment nginx-ga110 --image=nginx
+  kubectl exec -it deploy/nginx-ga110 -- lsblk
+  kubectl exec -it deploy/nginx-ga110 -- df -h
+
+Nota 7: estos comandos muestran los discos que el pod ve.
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Eliminar pod y desplegar servicio con IP (nota 8)
+--------------------------------------------------------------------------------
+  kubectl delete deployment nginx-ga110
+  kubectl create deployment nginx-ga110 --image=nginx
+  kubectl expose deployment nginx-ga110 --port=80 --type=LoadBalancer
+  kubectl get svc nginx-ga110
+
+Anotar la EXTERNAL-IP. Es la IP pública del Service LoadBalancer (nota 8).
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Aprovisionamiento dinámico (notas 6 y 9)
+--------------------------------------------------------------------------------
+GKE已经有 StorageClass por defecto (pd-standard) que crea discos bajo demanda.
+
+  kubectl get storageclass
+
+Crear un PVC que pedirá un disco automáticamente:
+
+  cat > pvc-ga110.yaml <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nginx-pvc-ga110
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+  kubectl apply -f pvc-ga110.yaml
+  kubectl get pvc nginx-pvc-ga110
+  gcloud compute disks list     # aparece un disco nuevo (nota 9)
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Crear disco nginx-disk
+--------------------------------------------------------------------------------
+  cat > nginx-disk-ga110.yaml <<'EOF'
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: nginx-disk
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes: [ReadWriteOnce]
+  gcePersistentDisk:
+    pdName: nginx-disk
+    fsType: ext4
+EOF
+  gcloud compute disks create nginx-disk --size=1GB --zone=us-central1-a
+  kubectl apply -f nginx-disk-ga110.yaml
+  kubectl get pv nginx-disk
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Obtener manifiesto YAML del servicio y editarlo (nota 10)
+--------------------------------------------------------------------------------
+  kubectl get service nginx-ga110 -o yaml > nginx-ga110.yaml
+  nano nginx-ga110.yaml     # cambiar image por la personalizada, añadir volumen
+  kubectl apply -f nginx-ga110.yaml
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Redesplegar con volumen dinámico (nota 11)
+--------------------------------------------------------------------------------
+  kubectl delete service nginx-ga110
+  kubectl delete deployment nginx-ga110
+  cat > nginx-dynamic-ga110.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-ga110
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: nginx-ga110}
+  template:
+    metadata:
+      labels: {app: nginx-ga110}
+    spec:
+      containers:
+      - name: nginx
+        image: nginx
+        volumeMounts:
+        - name: datos
+          mountPath: /usr/share/nginx/html
+      volumes:
+      - name: datos
+        persistentVolumeClaim:
+          claimName: nginx-pvc-ga110
+EOF
+  kubectl apply -f nginx-dynamic-ga110.yaml
+  kubectl expose deployment nginx-ga110 --port=80 --type=LoadBalancer
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — Blogserver como contenedor (notas 12 y 13)
+--------------------------------------------------------------------------------
+CONSOLA: Artifact Registry > crear repo blog-ga110.
+
+  docker pull wordpress:latest
+  docker tag wordpress:latest us-central1-docker.pkg.dev/arso-lab-ga110-2/blog-ga110/blogserver-ga110:ga110
+  docker push us-central1-docker.pkg.dev/arso-lab-ga110-2/blog-ga110/blogserver-ga110:ga110
+
+Desplegar en Cloud Run (serverless):
+  gcloud run deploy blogserver-ga110 \
+    --image=us-central1-docker.pkg.dev/arso-lab-ga110-2/blog-ga110/blogserver-ga110:ga110 \
+    --region=us-central1 --allow-unauthenticated
+
+Nota 13: si el blog necesita BD, Cloud SQL es la opción gestionada.
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Eliminar y redeploy en serverless
+--------------------------------------------------------------------------------
+  gcloud run services delete blogserver-ga110 --region=us-central1 --quiet
+  gcloud run deploy blogserver-ga110 --image=... --region=us-central1 --allow-unauthenticated
+
+Argumentar: el estado del blog se pierde si no se usa volumen persistente;
+Cloud Run permite montar volúmenes mediante Cloud Storage FUSE, no discos.
+
+--------------------------------------------------------------------------------
+ APARTADO 11 — Servidor de correo Axigen (notas 14, 15, 16, 17)
+--------------------------------------------------------------------------------
+  docker pull axigen/mailserver:latest
+  docker tag axigen/mailserver:latest \
+    us-central1-docker.pkg.dev/arso-lab-ga110-2/mail-ga110/mailserver-ga110:ga110
+  docker push us-central1-docker.pkg.dev/arso-lab-ga110-2/mail-ga110/mailserver-ga110:ga110
+
+Nota 17: el puerto 25 está restringido en GCP (solo SMTP via SMTP relay o 587).
+Exponer 25, 443 y 9000; mencionar la restricción en la defensa.
+
+--------------------------------------------------------------------------------
+ APARTADO 12 — Publicar y etiquetar imagen mailserver-ga110
+--------------------------------------------------------------------------------
+Ya hecho en el apartado 11. Verificar:
+  gcloud artifacts docker images list us-central1-docker.pkg.dev/arso-lab-ga110-2/mail-ga110
+
+--------------------------------------------------------------------------------
+ APARTADO 13 — Clúster Autopilot para el correo (notas 18, 19)
+--------------------------------------------------------------------------------
+CONSOLA: GKE > Clústeres > Crear > Autopilot > ga110-cluster-kubernetes.
+
+  gcloud container clusters create-auto ga110-cluster-kubernetes --region=us-central1
+  gcloud container clusters get-credentials ga110-cluster-kubernetes --region=us-central1
+
+--------------------------------------------------------------------------------
+ APARTADO 14 — Desplegar y exponer mailserver
+--------------------------------------------------------------------------------
+  kubectl create deployment mailserver-ga110 \
+    --image=us-central1-docker.pkg.dev/arso-lab-ga110-2/mail-ga110/mailserver-ga110:ga110
+  kubectl expose deployment mailserver-ga110 \
+    --port=25 --target-port=25 --type=LoadBalancer --name=mailserver-svc-ga110
+  # añadir 443 y 9000 con un Service extra o editar el YAML
+
+Nota 20: el contenedor guarda datos en un volumen Docker; en Kubernetes hay que
+sustituirlo por un PVC (apartado 15).
+
+--------------------------------------------------------------------------------
+ APARTADO 15 — Montar volumen persistente en las rutas de Axigen (nota 21)
+--------------------------------------------------------------------------------
+  cat > mail-pvc-ga110.yaml <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mail-data-ga110
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+EOF
+  kubectl apply -f mail-pvc-ga110.yaml
+  # editar el deployment para montar en /var/opt/axigen (ruta real de datos)
+  kubectl edit deployment mailserver-ga110
+  # bajo containers[0].volumeMounts:
+  #   - name: mail-data
+  #     mountPath: /var/opt/axigen
+  # bajo spec.volumes:
+  #   - name: mail-data
+  #     persistentVolumeClaim: {claimName: mail-data-ga110}
+
+--------------------------------------------------------------------------------
+ APARTADO 16 — Servidor LDAP contenerizado (nota 22)
+--------------------------------------------------------------------------------
+  docker pull osixia/openldap:1.5.0
+  docker tag osixia/openldap:1.5.0 \
+    us-central1-docker.pkg.dev/arso-lab-ga110-2/ldap-ga110/ldap-ga110:ga110
+  docker push us-central1-docker.pkg.dev/arso-lab-ga110-2/ldap-ga110/ldap-ga110:ga110
+
+  kubectl create deployment ldap-ga110 \
+    --image=us-central1-docker.pkg.dev/arso-lab-ga110-2/ldap-ga110/ldap-ga110:ga110
+  kubectl expose deployment ldap-ga110 --port=389 --type=ClusterIP
+
+Probar desde un pod:
+  kubectl run ldap-test-ga110 --rm -it --image=osixia/openldap:1.5.0 -- \
+    ldapsearch -x -H ldap://ldap-ga110 -b "dc=example,dc=org"
+
+--------------------------------------------------------------------------------
+ LIMPIEZA (dos clústeres = coste alto; borrar sí o sí)
+--------------------------------------------------------------------------------
+  gcloud container clusters delete ga110-cluster-estandar --zone=us-central1-a --quiet
+  gcloud container clusters delete ga110-cluster-kubernetes --region=us-central1 --quiet
+  gcloud run services delete blogserver-ga110 --region=us-central1 --quiet 2>/dev/null || true
+  gcloud compute disks delete nginx-disk --zone=us-central1-a --quiet 2>/dev/null || true
+  for repo in blog-ga110 mail-ga110 ldap-ga110; do
+    gcloud artifacts repositories delete $repo --location=us-central1 --quiet 2>/dev/null || true
+  done
+  cd ~/ARSO/LockIn && ./resumen_proyecto.sh

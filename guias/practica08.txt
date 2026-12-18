@@ -1,0 +1,192 @@
+================================================================================
+ PRÁCTICA 8 — CONTENEDORES, ARTIFACT REGISTRY, CLOUD RUN Y GKE
+ (Fuente: ~/ARSO/Practica8_ARSO.pdf)
+================================================================================
+
+OBJETIVO
+--------
+Trabajar con imágenes de contenedores en Artifact Registry, desplegar en Cloud Run,
+en GKE y desplegar un broker MQTT.
+
+NOMBRES (login = ga110)
+-----------------------
+  repositorio:  helloapp-ga110
+  imágenes:     ejemplo-ga110:ga110, nginx personalizada
+  servicio:     ejemplo-ga110 (Cloud Run)
+  MQTT:         mosquitto-ga110
+  clúster:      ga110-cluster (GKE Standard, 3 nodos)
+
+--------------------------------------------------------------------------------
+ APARTADO 1 — Acceder a la consola y verificar repositorio
+--------------------------------------------------------------------------------
+CONSOLA: https://console.cloud.google.com, seleccionar proyecto arso-lab-ga110-2.
+Abrir Cloud Shell desde el botón >_ de la barra superior.
+
+Verificar identidad y proyecto (nota 6):
+  gcloud auth list
+  gcloud config list
+  gcloud artifacts repositories list
+
+--------------------------------------------------------------------------------
+ APARTADO 2 — Habilitar APIs (nota 5)
+--------------------------------------------------------------------------------
+CONSOLA: APIs y servicios > Biblioteca > buscar y habilitar:
+  - Artifact Registry API  (artifactregistry.googleapis.com)
+  - Cloud Run API          (run.googleapis.com)
+  - Kubernetes Engine API  (container.googleapis.com)
+  - Cloud Build API        (cloudbuild.googleapis.com)
+
+  gcloud services enable artifactregistry.googleapis.com run.googleapis.com \
+    container.googleapis.com cloudbuild.googleapis.com
+
+--------------------------------------------------------------------------------
+ APARTADO 3 — Descargar imagen de ejemplo y comprobarla
+--------------------------------------------------------------------------------
+Nota 7: hello-app está en gcr.io/google-samples/hello-app.
+
+  docker pull gcr.io/google-samples/hello-app:1.0
+  docker run --rm -p 8080:8080 gcr.io/google-samples/hello-app:1.0
+  # en otra pestaña: curl http://localhost:8080
+
+--------------------------------------------------------------------------------
+ APARTADO 4 — Etiquetar la imagen (nota 8)
+--------------------------------------------------------------------------------
+Formato GCP: [REGION]-docker.pkg.dev/[PROJECT]/[REPO]/[IMAGE]:[TAG]
+
+  docker tag gcr.io/google-samples/hello-app:1.0 \
+    us-central1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/ejemplo-ga110:ga110
+
+  docker images | grep ejemplo-ga110
+
+--------------------------------------------------------------------------------
+ APARTADO 5 — Crear repositorio y subir imagen (nota 9)
+--------------------------------------------------------------------------------
+CONSOLA: Artifact Registry > Repositorios > Crear:
+  - Nombre: helloapp-ga110
+  - Formato: Docker
+  - Modo: estándar
+  - Ubicación: us-central1
+
+  gcloud artifacts repositories create helloapp-ga110 \
+    --repository-format=docker --location=us-central1
+  gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+  docker push us-central1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/ejemplo-ga110:ga110
+
+Verificar en consola que la imagen aparece dentro del repositorio.
+
+--------------------------------------------------------------------------------
+ APARTADO 6 — Personalizar imagen oficial de Nginx
+--------------------------------------------------------------------------------
+  docker pull nginx:latest
+  mkdir -p ~/nginx-ga110 && cd ~/nginx-ga110
+  echo '<h1>Nginx personalizado — ga110</h1>' > index.html
+  cat > Dockerfile <<'EOF'
+FROM nginx:latest
+COPY index.html /usr/share/nginx/html/index.html
+EOF
+  docker build -t us-central1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/nginx-ga110:ga110 .
+  docker push us-central1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/nginx-ga110:ga110
+
+--------------------------------------------------------------------------------
+ APARTADO 7 — Desplegar en Cloud Run (nota 10)
+--------------------------------------------------------------------------------
+CONSOLA: Cloud Run > Crear servicio:
+  - Imagen: us-central1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/ejemplo-ga110:ga110
+  - Región: us-central1
+  - Autenticación: permitir invocaciones no autenticadas (para la prueba)
+
+  gcloud run deploy ejemplo-ga110 \
+    --image=us-central1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/ejemplo-ga110:ga110 \
+    --region=us-central1 --allow-unauthenticated --platform=managed
+
+Copiar la URL que imprime y verificar con curl/navegador.
+
+--------------------------------------------------------------------------------
+ APARTADO 8 — Broker MQTT Eclipse Mosquitto (notas 11 y 12)
+--------------------------------------------------------------------------------
+  docker pull eclipse-mosquitto:2
+  mkdir -p ~/mosquitto-ga110 && cd ~/mosquitto-ga110
+  cat > mosquitto.conf <<'EOF'
+listener 1883
+allow_anonymous true
+EOF
+  docker run -d --name mosquitto-ga110 -p 1883:1883 \
+    -v $PWD/mosquitto.conf:/mosquitto/config/mosquitto.conf eclipse-mosquitto:2
+
+Probar pub/sub (notas 13 y 14 del PDF):
+  # Terminal 1 (suscriptor):
+  mosquitto_sub -h <IP_SERVICIO> -p 1883 -t test/topic
+  # Terminal 2 (publicador):
+  mosquitto_pub -h <IP_SERVICIO> -p 1883 -t test/topic -m "Hola desde ga110!"
+
+En GCP, para exponerlo: Cloud Run no soporta MQTT nativo en el puerto 1883;
+alternativa: desplegar en una VM con Docker y abrir tcp:1883:
+  cd ~/ARSO/LockIn && ./abrir_puerto.sh allow-mqtt-ga110 tcp:1883 mqtt-vm
+
+--------------------------------------------------------------------------------
+ APARTADO 9 — Clúster GKE Standard ga110-cluster (notas 15 y 16)
+--------------------------------------------------------------------------------
+CONSOLA: Kubernetes Engine > Clústeres > Crear > GKE Standard:
+  - Nombre: ga110-cluster
+  - Zona: us-central1-a
+  - Nodos: 3, e2-medium
+  - Crear.
+
+  gcloud container clusters create ga110-cluster \
+    --zone=us-central1-a --num-nodes=3 --machine-type=e2-medium
+
+Obtener credenciales (nota 17):
+  gcloud container clusters get-credentials ga110-cluster --zone=us-central1-a
+  kubectl config current-context
+
+--------------------------------------------------------------------------------
+ APARTADO 10 — Verificar versión y nodos (nota 18)
+--------------------------------------------------------------------------------
+  kubectl version
+  kubectl get nodes -o wide
+
+Los 3 nodos deben aparecer en estado Ready.
+
+--------------------------------------------------------------------------------
+ APARTADO 11 — Desplegar Nginx desde la última imagen (notas 19 y 20)
+--------------------------------------------------------------------------------
+  kubectl create deployment nginx --image=us-central1-docker.pkg.dev/arso-lab-ga110-2/helloapp-ga110/nginx-ga110:ga110
+  kubectl expose deployment nginx --port=80 --type=LoadBalancer
+  kubectl get services nginx
+
+Copiar la EXTERNAL-IP y navegar. Para borrar (nota 21):
+  kubectl delete service nginx
+  kubectl delete deployment nginx
+
+--------------------------------------------------------------------------------
+ APARTADO 12 — Monitorizar y escalar (notas 22 y 23)
+--------------------------------------------------------------------------------
+CONSOLA: Kubernetes Engine > Cargas de trabajo > nginx > ver métricas.
+
+  kubectl scale deployment nginx --replicas=10
+  kubectl get pods
+
+Escalado automático (nota del final del PDF: "0 nodos cuando no haya peticiones"):
+  gcloud container clusters update ga110-cluster --zone=us-central1-a \
+    --enable-autoscaling --min-nodes=0 --max-nodes=5
+
+--------------------------------------------------------------------------------
+ APARTADO 13 — Despliegue serverless adicional
+--------------------------------------------------------------------------------
+El PDF cierra sugiriendo comparar GKE con Cloud Run. Ya desplegamos en Cloud Run
+en el apartado 7; argumentar diferencias:
+  - Cloud Run: sin gestionar nodos, escala a 0, ideal para peticiones HTTP.
+  - GKE: control total, apto para MQTT/stateful, pero los nodos cuestan aunque
+    estén ociosos (salvo autoscaling a 0).
+
+--------------------------------------------------------------------------------
+ LIMPIEZA (CRÍTICA: GKE es el mayor coste del laboratorio)
+--------------------------------------------------------------------------------
+  kubectl delete service nginx 2>/dev/null || true
+  kubectl delete deployment nginx 2>/dev/null || true
+  gcloud container clusters delete ga110-cluster --zone=us-central1-a --quiet
+  gcloud run services delete ejemplo-ga110 --region=us-central1 --quiet
+  gcloud artifacts repositories delete helloapp-ga110 --location=us-central1 --quiet
+  docker rm -f mosquitto-ga110 2>/dev/null || true
+  ./cerrar_puerto.sh allow-mqtt-ga110 -y 2>/dev/null || true
+  ./resumen_proyecto.sh    # debe mostrar "sin GKE o API no activa"
