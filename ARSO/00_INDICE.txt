@@ -1,41 +1,58 @@
 ================================================================================
- DESARROLLO GA110 — ÍNDICE DE GUÍAS Y PLANES (TXT)
+ ARSO GA110 — ÍNDICE COMPLETO DE LA CARPETA
 ================================================================================
 
-Este directorio contiene el desarrollo completo en formato TXT de las prácticas
-trabajadas, más el plan de facturación y el procedimiento de Cloud Shell.
-Convención: sufijo ga110 en TODOS los nombres de recursos. Prioridad: consola web
-de GCP; terminal solo para SSH/comandos dentro de las MVs.
+Esta carpeta es una copia de TODO el contenido de /home/laflame/ARSO
+(excluyendo el propio repositorio LockIn para no anidarlo y el binario
+chr-7.24.8.img de 128 MB, que supera el límite de 100 MB de GitHub).
+
+Convención: sufijo ga110 en TODOS los nombres de recursos. Prioridad: consola
+web de GCP; terminal solo para SSH/comandos dentro de las MVs.
 
 --------------------------------------------------------------------------------
- GUÍAS DE DESARROLLO
+ GUÍAS DE DESARROLLO (TXT)
 --------------------------------------------------------------------------------
-desarrollo_practica1_ga110.txt
+Practica_1/desarrollo_practica1_ga110.txt
   P1 — Despliegue y gestión básica de MVs: red net-ga110, RDP con firewall,
   claves SSH, usuario gerente, mv-p2 con shellinabox en el puerto 80, imagen
   privada y apagado automático.
 
-desarrollo_practica2_ga110.txt
+Practica_2/desarrollo_practica2_ga110.txt
   P2 — LAMP en Debian, phpinfo, usuario admin, snapshot + dos imágenes, disco
   persistente con fstab/UUID y resize, RAID 10, IAM + script de recuperación.
 
-desarrollo_practica3_ga110.txt
+Practica_3/desarrollo_practica3_ga110.txt
   P3 — Usuarios/grupos/cuotas, /etc/skel desde shellinabox, partición Linux y LVM,
   copias con rotación, WireGuard, recuperación, snapshot compartido y RAID 5 persistente.
 
-desarrollo_practica4_ga110.txt
+Practica_4/desarrollo_practica4_ga110.txt
   P4 — Mikrotik RouterOS por WebFig: redes, CHR con 2 NICs, IPs/rutas/DNS/MTU,
   masquerade, ARP estático (gotcha real), cliente + ruta, WebFig al 3389,
   dst-nat 80 -> servidor y persistencia (apdos 1-11).
 
-desarrollo_practica6_ga110.txt
+Practica_6/desarrollo_practica6_ga110.txt
   P6 — Autoescalado: backend en modo TASA, autoscaler con clave correcta,
   verificación con ab y ulimit.
 
-desarrollo_practica7_ga110.txt
+Practica_7/desarrollo_practica7_ga110.txt
   P7 — Docker + Terraform + SSHFS + Swarm: cloud-init, volumen voldocker-ga110,
   4 nodos, sshvolumen-ga110, app-nodo1-ga110, app-cluster-ga110 (5 réplicas),
   subdominios y stack Swarm, con los gotchas reales del entorno arso-lab-ga110-2.
+
+--------------------------------------------------------------------------------
+ ENUNCIADOS Y GUÍAS ORIGINALES
+--------------------------------------------------------------------------------
+Practica_1 (1).pdf, Pratica_2_2026-27.pdf, Práctica_3_2026-27.pdf,
+Practica_6_ARSO_Enunciado.pdf, Pratica_4_2026-27.pdf, Pratica_5_2026-27.pdf,
+Pratica_7_2026-27.pdf, Practica8_ARSO.pdf, Pratica_9_2026-27.pdf,
+Pratica_10_2026-27.pdf — enunciados oficiales.
+
+Practica_1..Practica_10/ — guías y material de apoyo originales de cada práctica.
+
+Estudio/ — método de estudio, chuleta, referencia de comandos, guía de
+reconstrucción total, protocolo de proyecto nuevo, errores y diagnóstico,
+y ejercicios B01-B12 (IAM, cómputo, discos, RAID/LVM, backup, redes,
+MikroTik, servicios web, Docker Swarm, GKE, serverless y producción).
 
 --------------------------------------------------------------------------------
  PLANES Y PROCEDIMIENTOS
@@ -49,17 +66,20 @@ Procedimiento_Cloud_Shell_GitHub_ga110.txt
   borrar el clon sin dejar rastro (historial, credenciales y cachés).
 
 --------------------------------------------------------------------------------
- MATERIAL DE APOYO
+ MIKROTIK
 --------------------------------------------------------------------------------
-practica6/Guia_Practica_6_ARSO.md
-practica7/Guia_Practica_7_ARSO.md
-practica7/Guion_Demo_Practica_7.md
-practica7/verificacion-produccion.md
-practica7/cloud-init-docker-ga110.yaml
-practica7/Terraform/                (providers, variables, main, outputs, tfvars.example)
-practica7/scripts/                 (preparar-sshfs.sh, verificar-volumen.sh, arreglar-alias)
-practica7/servidorWeb/              (docker-compose + Dockerfiles central/sucursal + nginx-proxy)
-practica7/servidorWeb2/             (stack Swarm Tomcat + WordPress + MariaDB)
+Mikrotik/chr-7.24.8-image.tar.gz (44 MB) y Mikrotik/chr-7.24.8.img.zip (44 MB)
+  Imágenes Cloud Hosted Router de MikroTik 7.24.8.
+
+Mikrotik/README_EXCLUIDO.txt
+  Explica por qué NO se subió chr-7.24.8.img (128 MB, límite de GitHub de
+  100 MB) y cómo descargarlo desde https://mikrotik.com/download.
+
+--------------------------------------------------------------------------------
+ OTROS
+--------------------------------------------------------------------------------
+limpiezaP3.sh — script de limpieza de la práctica 3.
+pvol-claim-ldap.yaml — manifiesto Kubernetes de volumen LDAP.
 
 --------------------------------------------------------------------------------
  AVISO

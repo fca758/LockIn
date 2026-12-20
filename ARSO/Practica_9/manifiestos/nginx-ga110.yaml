@@ -1,0 +1,39 @@
+# Apartados 7-9 — deployment Nginx sobre el PVC nginx-disk
+# Se obtiene con: kubectl get deployment nginx-ga110 -o yaml > nginx-ga110.yaml
+# y se limpian creationTimestamp, resourceVersion, uid, progressDeadlineSeconds,
+# revisionHistoryLimit y todo el bloque status:.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-ga110
+  labels:
+    app: nginx-ga110
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nginx-ga110
+  template:
+    metadata:
+      labels:
+        app: nginx-ga110
+    spec:
+      containers:
+        - image: nginx
+          imagePullPolicy: Always
+          name: my-nginx
+          resources: {}
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+            # Ruta literal del enunciado.
+            - mountPath: "/var/www/html"
+              name: www
+            # Ruta real desde la que Nginx sirve en la imagen oficial.
+            # Al ser el MISMO PVC en las dos rutas, basta escribir en una.
+            - mountPath: "/usr/share/nginx/html"
+              name: www
+      volumes:
+        - name: www
+          persistentVolumeClaim:
+            claimName: nginx-disk

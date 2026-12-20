@@ -1,0 +1,21 @@
+# Configuración ESTÁTICA de Filebeat para la versión 1 del playbook
+# (legacy/filebeat-v1.yml). Rellena los tres valores de Elastic Cloud
+# antes de ejecutar el playbook por primera vez.
+filebeat.inputs:
+  - type: filestream
+    id: apache-access-ga110
+    enabled: true
+    paths:
+      - /var/log/apache2/access.log
+
+output.elasticsearch:
+  hosts: ["https://REEMPLAZA-ES.us-central1.gcp.cloud.es.io:443"]
+  username: "elastic"
+  password: "REEMPLAZA-CONTRASENA"
+
+setup.kibana:
+  host: "https://REEMPLAZA-KB.us-central1.gcp.cloud.es.io:443"
+  username: "elastic"
+  password: "REEMPLAZA-CONTRASENA"
+
+logging.level: info

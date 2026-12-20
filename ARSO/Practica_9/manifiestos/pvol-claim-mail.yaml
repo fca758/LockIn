@@ -1,0 +1,11 @@
+# Apartado 17 — disco persistente para Axigen (10 Gi es suficiente para la demo)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: axigen-disk
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi

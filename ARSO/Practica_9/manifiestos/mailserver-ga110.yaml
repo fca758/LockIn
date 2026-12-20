@@ -1,0 +1,37 @@
+# Apartado 15 — despliegue inicial del servidor de correo (AUN SIN PVC).
+# En Autopilot los requests son la factura: 1 vCPU / 2 Gi es el mínimo
+# con el que Axigen arranca sin CrashLoopBackOff. requests == limits.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailserver-ga110
+  labels:
+    app: mailserver-ga110
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mailserver-ga110
+  template:
+    metadata:
+      labels:
+        app: mailserver-ga110
+    spec:
+      containers:
+        - name: mailserver
+          image: us-central1-docker.pkg.dev/stunning-hull-435611-a1/mailserver-ga110/mailserver-ga110:ga110
+          imagePullPolicy: Always
+          ports:
+            - name: smtp
+              containerPort: 25
+            - name: webmail
+              containerPort: 443
+            - name: webadmin
+              containerPort: 9000
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"

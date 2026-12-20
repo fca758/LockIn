@@ -1,0 +1,8 @@
+# Endpoint de Elasticsearch del deployment de Elastic Cloud.
+# Elastic Cloud -> tu deployment -> Elasticsearch -> "Copy endpoint".
+elasticsearch_url: "https://elastic-cloud-ga110-7df055.es.us-central1.gcp.cloud.es.io:443"
+
+# Endpoint de Kibana (para "filebeat setup").
+kibana_url: "https://elastic-cloud-ga110-7df055.kb.us-central1.gcp.cloud.es.io:443"
+
+elastic_user: "elastic"

@@ -1,0 +1,66 @@
+---
+# Playbook INICIAL (versión 1) del apartado 6, ANTES de la modificación
+# que exige el apartado 7.
+#
+# La diferencia con la versión final (../filebeat.yml) es intencionada:
+#   - la versión de Filebeat está HARDCODEADA aquí (8.19.26);
+#   - la configuración se COPIA de un fichero estático (files/filebeat.yml);
+#   - NO hay plantilla Jinja2 ni handler.
+#
+# Sirve para grabar la primera parte del vídeo 2 y luego mostrar el diff
+# contra la versión final. Uso:
+#   cp legacy/filebeat-v1.yml filebeat-v1.yml
+#   ansible-playbook -i inventory.ini filebeat-v1.yml
+---
+- name: Instalar y configurar Filebeat en los nodos web (version inicial)
+  hosts: web
+  become: true
+  vars_files:
+    - secrets.yml
+
+  tasks:
+    - name: Instalar dependencias del repositorio APT
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - gnupg
+          - python3-debian
+        state: present
+        update_cache: true
+
+    - name: Anadir la clave GPG de Elastic
+      ansible.builtin.get_url:
+        url: https://artifacts.elastic.co/GPG-KEY-elasticsearch
+        dest: /usr/share/keyrings/elastic-keyring.asc
+        mode: "0644"
+
+    - name: Anadir el repositorio APT de Elastic 8.x
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/elastic-keyring.asc] https://artifacts.elastic.co/packages/8.x/apt stable main"
+        filename: elastic-8
+        state: present
+
+    - name: Instalar Filebeat 8.19.26
+      ansible.builtin.apt:
+        name: "filebeat=8.19.26"
+        state: present
+        update_cache: true
+        allow_downgrade: true
+
+    - name: Copiar la configuracion de Filebeat
+      ansible.builtin.copy:
+        src: files/filebeat.yml
+        dest: /etc/filebeat/filebeat.yml
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Habilitar y reiniciar Filebeat
+      ansible.builtin.systemd:
+        name: filebeat
+        enabled: true
+        state: restarted
+
+    - name: Comprobar la conectividad con Elasticsearch
+      ansible.builtin.command: filebeat test output
+      changed_when: false

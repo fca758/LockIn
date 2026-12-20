@@ -1,0 +1,71 @@
+# Apartado 20 — OpenLDAP + Service interno (ClusterIP).
+# El dominio/prueba y la contraseña Admin son los que exige el enunciado.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ga110-openldap
+  labels:
+    app: ga110-openldap
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ga110-openldap
+  template:
+    metadata:
+      labels:
+        app: ga110-openldap
+    spec:
+      containers:
+        - name: openldap
+          image: us-central1-docker.pkg.dev/stunning-hull-435611-a1/ldap-ga110/openldap-ga110:ga110
+          imagePullPolicy: Always
+          env:
+            - name: LDAP_ORGANISATION
+              value: "CloudAdmins"
+            - name: LDAP_DOMAIN
+              value: "prueba.org"
+            - name: LDAP_ADMIN_PASSWORD
+              value: "Admin"
+          ports:
+            - name: ldap
+              containerPort: 389
+            - name: ldaps
+              containerPort: 636
+          # e2-small: solo ~1,39 Gi asignables y los pods de sistema ya reservan
+          # casi todo. Requests mínimos para que el pod quepa; el límite real es 512Mi.
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: ldap-data
+              mountPath: /var/lib/ldap
+            - name: ldap-config
+              mountPath: /etc/ldap/slapd.d
+      volumes:
+        - name: ldap-data
+          persistentVolumeClaim:
+            claimName: ldap-data
+        - name: ldap-config
+          persistentVolumeClaim:
+            claimName: ldap-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ga110-openldap
+spec:
+  type: ClusterIP
+  selector:
+    app: ga110-openldap
+  ports:
+    - name: ldap
+      port: 389
+      targetPort: 389
+    - name: ldaps
+      port: 636
+      targetPort: 636

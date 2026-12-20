@@ -1,0 +1,791 @@
+{
+  "version": 4,
+  "terraform_version": "1.17.3",
+  "serial": 17,
+  "lineage": "3ff43961-1fbb-8c3a-3c5c-703cdce36a02",
+  "outputs": {
+    "cluster_endpoint": {
+      "value": "35.192.193.232",
+      "type": "string",
+      "sensitive": true
+    },
+    "cluster_name": {
+      "value": "ga110-cluster",
+      "type": "string"
+    },
+    "cluster_zone": {
+      "value": "us-central1-a",
+      "type": "string"
+    },
+    "comando_nodos": {
+      "value": "gcloud compute instances list --filter='name:gke-ga110-cluster' --format='table(name,networkInterfaces[0].networkIP,networkInterfaces[0].accessConfigs[0].natIP)'",
+      "type": "string"
+    },
+    "node_pool": {
+      "value": "default-pool",
+      "type": "string"
+    }
+  },
+  "resources": [
+    {
+      "mode": "managed",
+      "type": "google_container_cluster",
+      "name": "primary",
+      "provider": "provider[\"registry.terraform.io/hashicorp/google\"]",
+      "instances": [
+        {
+          "schema_version": 2,
+          "attributes": {
+            "addons_config": [
+              {
+                "cloudrun_config": [],
+                "config_connector_config": [],
+                "dns_cache_config": [
+                  {
+                    "enabled": true
+                  }
+                ],
+                "gce_persistent_disk_csi_driver_config": [
+                  {
+                    "enabled": true
+                  }
+                ],
+                "gcp_filestore_csi_driver_config": [
+                  {
+                    "enabled": true
+                  }
+                ],
+                "gcs_fuse_csi_driver_config": [],
+                "gke_backup_agent_config": [],
+                "horizontal_pod_autoscaling": [],
+                "http_load_balancing": [],
+                "lustre_csi_driver_config": [],
+                "network_policy_config": [
+                  {
+                    "disabled": true
+                  }
+                ],
+                "parallelstore_csi_driver_config": [],
+                "ray_operator_config": [],
+                "stateful_ha_config": []
+              }
+            ],
+            "allow_net_admin": null,
+            "anonymous_authentication_config": [
+              {
+                "mode": "LIMITED"
+              }
+            ],
+            "authenticator_groups_config": [],
+            "binary_authorization": [
+              {
+                "enabled": false,
+                "evaluation_mode": ""
+              }
+            ],
+            "cluster_autoscaling": [
+              {
+                "auto_provisioning_defaults": [],
+                "auto_provisioning_locations": [],
+                "autoscaling_profile": "BALANCED",
+                "enabled": false,
+                "resource_limits": []
+              }
+            ],
+            "cluster_ipv4_cidr": "10.96.0.0/14",
+            "confidential_nodes": [],
+            "control_plane_endpoints_config": [
+              {
+                "dns_endpoint_config": [
+                  {
+                    "allow_external_traffic": false,
+                    "endpoint": "gke-88c7a87e92a14166af8e256db3b2e39652e7-112593080558.us-central1-a.gke.goog"
+                  }
+                ],
+                "ip_endpoints_config": [
+                  {
+                    "enabled": true
+                  }
+                ]
+              }
+            ],
+            "cost_management_config": [],
+            "database_encryption": [
+              {
+                "key_name": "",
+                "state": "DECRYPTED"
+              }
+            ],
+            "datapath_provider": "",
+            "default_max_pods_per_node": 110,
+            "default_snat_status": [
+              {
+                "disabled": false
+              }
+            ],
+            "deletion_protection": false,
+            "description": "",
+            "disable_l4_lb_firewall_reconciliation": false,
+            "dns_config": [],
+            "effective_labels": {
+              "goog-terraform-provisioned": "true"
+            },
+            "enable_autopilot": false,
+            "enable_cilium_clusterwide_network_policy": false,
+            "enable_fqdn_network_policy": false,
+            "enable_intranode_visibility": false,
+            "enable_k8s_beta_apis": [],
+            "enable_kubernetes_alpha": false,
+            "enable_l4_ilb_subsetting": false,
+            "enable_legacy_abac": false,
+            "enable_multi_networking": false,
+            "enable_shielded_nodes": true,
+            "enable_tpu": false,
+            "endpoint": "35.192.193.232",
+            "enterprise_config": [
+              {
+                "cluster_tier": "STANDARD",
+                "desired_tier": ""
+              }
+            ],
+            "fleet": [],
+            "gateway_api_config": [],
+            "gke_auto_upgrade_config": [],
+            "id": "projects/stunning-hull-435611-a1/locations/us-central1-a/clusters/ga110-cluster",
+            "identity_service_config": [],
+            "in_transit_encryption_config": "",
+            "initial_node_count": 1,
+            "ip_allocation_policy": [
+              {
+                "additional_ip_ranges_config": [],
+                "additional_pod_ranges_config": [],
+                "cluster_ipv4_cidr_block": "10.96.0.0/14",
+                "cluster_secondary_range_name": "gke-ga110-cluster-pods-88c7a87e",
+                "pod_cidr_overprovision_config": [
+                  {
+                    "disabled": false
+                  }
+                ],
+                "services_ipv4_cidr_block": "34.118.224.0/20",
+                "services_secondary_range_name": "",
+                "stack_type": "IPV4"
+              }
+            ],
+            "label_fingerprint": "78cdf2f6",
+            "location": "us-central1-a",
+            "logging_config": [
+              {
+                "enable_components": [
+                  "SYSTEM_COMPONENTS",
+                  "WORKLOADS"
+                ]
+              }
+            ],
+            "logging_service": "logging.googleapis.com/kubernetes",
+            "maintenance_policy": [],
+            "master_auth": [
+              {
+                "client_certificate": "",
+                "client_certificate_config": [
+                  {
+                    "issue_client_certificate": false
+                  }
+                ],
+                "client_key": "",
+                "cluster_ca_certificate": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVMVENDQXBXZ0F3SUJBZ0lSQU5Nd2Z0WEtaY1BtdlZ2S1RjUng3ZXN3RFFZSktvWklodmNOQVFFTEJRQXcKTHpFdE1Dc0dBMVVFQXhNa1pUSXdNMlE1TW1JdFkyUTROQzAwTlRoaUxXSmhNMkV0TkRnelltVTNOVEUzTUdWaApNQ0FYRFRJMk1USXhNekV4TXpVME0xb1lEekl3TlRZeE1qQTFNVEl6TlRReldqQXZNUzB3S3dZRFZRUURFeVJsCk1qQXpaRGt5WWkxalpEZzBMVFExT0dJdFltRXpZUzAwT0ROaVpUYzFNVGN3WldFd2dnR2lNQTBHQ1NxR1NJYjMKRFFFQkFRVUFBNElCandBd2dnR0tBb0lCZ1FDdlA4aitOU0hpOThwNWYrV3MwcVIyN1pPVnppVm9oVy9iUkZlZwpSWS9SQXRaVXRzWTg1bVovNGNCLzdKSlQ3ejg3bU5KSFhNb0NHSVRtZkV6TjhnRUMrZEtLYVdWbCs5VGR6UFFsCmVmek80a3lGR2ZhN01VUnBDRVcyaFY0dmVRMEJnRXZnTTlaUHlwRysxZ0JKMXdaNUxCRGRxdWlabGxHSGtRYzUKek9ZREc5TTUva1dVVXF4QVFIRmJ4bmJXQmdMTjVYdlRDTkRuZHdSYTNvdlg4VmdVVmozZ2tkeDV0VCtydGJnRwpGMngvVzBQREV3ZGpSNkJQLzE3K3IzNVRzK1o0a2lkV0dVSEFXVWZLbU5ROXVIYkZyK29LYlFLUUNOYzEyQm56Ck9VOXVIUDJnc2h5dFFjcENJdW1WZEF4Y3lDdVZXQnhId1FaRXdnSGpSNENxSEJRMlpxM0hQSUZCWTluSlhiRm0KdXVzdzJGZzB2Rk0vd2ZnSnd1R21Qa0VJNy9za3F4eE1CWTJtWFNvWkpzQldEZ1RHMk42OURQOXdlSElGQzJqdApCYnc0ZlVkd0FmSkY2VHNZcDFnYkVnN0JjZDE2TkJYQitidUpDdEMrNjZ2SzhmWWlueUhyTnlacjRodHhBem9ECjZwcHYySzA2MkxYUHlKV0JBTHNQNUllR1Rya0NBd0VBQWFOQ01FQXdEZ1lEVlIwUEFRSC9CQVFEQWdJRU1BOEcKQTFVZEV3RUIvd1FGTUFNQkFmOHdIUVlEVlIwT0JCWUVGTEMrOFVUN2hmKzV1L0lLeXo4MFZwTEJoZHFQTUEwRwpDU3FHU0liM0RRRUJDd1VBQTRJQmdRQUtXWVRyZnRFTDZnN0xoSnREVU5LL3YyZm9CczluQTBMSlpNYjYxM1hkClVTK0pSUU5qelZxOXF0YkFwWGVocWVlWlVRZjBCc0dzS0RxV0FuQ3ZrMmxuOU92aFloaXBJZFgzSWpadTVqazcKT09GanprWUl5aG9vTyt2WDRIVFVZQTkvbE12N0V5bXN3RGhabk1xTHkvcGh6Y3hZc3dMaXZidkpqM3lWcE9FdApSS091NGNlU05wTnBXQitRM2dYUjdWUTVDVU9WdHhQN05UbVdCaG5NWUZaQTFLcndFWjFaYzljZkpqWTlWV2RaCmdRSVkycFB0ZWpjTGlaVXJpVUUrcUR2TzVQZDhtbzFYdjJJVlFqY3NQTTd1aFdNeldYcThnNjhOZ0VHZ0hheDAKQ2pXV3lVZ1BaeUlKMzZOZGRIWDhFY1psa2M5TzJRa203eWNPRVhmbGZ0UjJzZTZMdjNEMnk4V2xyOW9Xam1ZRQpoaEdyZ0p1RzlkL2ZOOEpibUZIOWt5akY1NEZTbkZTRkFpbDN2VFdkWEhIazEyOWEycld0WEx6ckFlWFA5cG1zCjRKTTNDSEtxTEtZTCtseGtHUGM1RmlTTmloeHk5NnJBS0RSZjE0a3JjOGs4RDA0S0Fnd1BkTGtyQ1pxTG5NRm0KenljN1lKcnpnbk8vRmR1d3p1YjVzN0E9Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K"
+              }
+            ],
+            "master_authorized_networks_config": [],
+            "master_version": "1.36.6-gke.1146000",
+            "mesh_certificates": [],
+            "min_master_version": null,
+            "monitoring_config": [
+              {
+                "advanced_datapath_observability_config": [
+                  {
+                    "enable_metrics": false,
+                    "enable_relay": false
+                  }
+                ],
+                "enable_components": [
+                  "SYSTEM_COMPONENTS",
+                  "STORAGE",
+                  "HPA",
+                  "POD",
+                  "DAEMONSET",
+                  "DEPLOYMENT",
+                  "STATEFULSET",
+                  "CADVISOR",
+                  "KUBELET",
+                  "DCGM",
+                  "JOBSET"
+                ],
+                "managed_prometheus": [
+                  {
+                    "auto_monitoring_config": [],
+                    "enabled": true
+                  }
+                ]
+              }
+            ],
+            "monitoring_service": "monitoring.googleapis.com/kubernetes",
+            "name": "ga110-cluster",
+            "network": "projects/stunning-hull-435611-a1/global/networks/default",
+            "network_performance_config": [],
+            "network_policy": [
+              {
+                "enabled": false,
+                "provider": "PROVIDER_UNSPECIFIED"
+              }
+            ],
+            "networking_mode": "VPC_NATIVE",
+            "node_config": [
+              {
+                "advanced_machine_features": [],
+                "boot_disk": [
+                  {
+                    "disk_type": "pd-standard",
+                    "provisioned_iops": 0,
+                    "provisioned_throughput": 0,
+                    "size_gb": 16
+                  }
+                ],
+                "boot_disk_kms_key": "",
+                "confidential_nodes": [],
+                "containerd_config": [],
+                "disk_size_gb": 16,
+                "disk_type": "pd-standard",
+                "effective_taints": [],
+                "enable_confidential_storage": false,
+                "ephemeral_storage_local_ssd_config": [],
+                "fast_socket": [],
+                "flex_start": false,
+                "gcfs_config": [],
+                "guest_accelerator": [],
+                "gvnic": [],
+                "host_maintenance_policy": [],
+                "image_type": "UBUNTU_CONTAINERD",
+                "kubelet_config": [
+                  {
+                    "allowed_unsafe_sysctls": [],
+                    "container_log_max_files": 0,
+                    "container_log_max_size": "",
+                    "cpu_cfs_quota": false,
+                    "cpu_cfs_quota_period": "",
+                    "cpu_manager_policy": "",
+                    "eviction_max_pod_grace_period_seconds": 0,
+                    "eviction_minimum_reclaim": [],
+                    "eviction_soft": [],
+                    "eviction_soft_grace_period": [],
+                    "image_gc_high_threshold_percent": 0,
+                    "image_gc_low_threshold_percent": 0,
+                    "image_maximum_gc_age": "",
+                    "image_minimum_gc_age": "",
+                    "insecure_kubelet_readonly_port_enabled": "FALSE",
+                    "max_parallel_image_pulls": 2,
+                    "pod_pids_limit": 0,
+                    "single_process_oom_kill": false
+                  }
+                ],
+                "labels": {
+                  "entorno": "arso",
+                  "practica": "10"
+                },
+                "linux_node_config": [],
+                "local_nvme_ssd_block_config": [],
+                "local_ssd_count": 0,
+                "local_ssd_encryption_mode": "",
+                "logging_variant": "DEFAULT",
+                "machine_type": "e2-small",
+                "max_run_duration": "",
+                "metadata": {
+                  "block-project-ssh-keys": "false",
+                  "disable-legacy-endpoints": "true"
+                },
+                "min_cpu_platform": "",
+                "node_group": "",
+                "oauth_scopes": [
+                  "https://www.googleapis.com/auth/cloud-platform"
+                ],
+                "preemptible": false,
+                "reservation_affinity": [],
+                "resource_labels": {
+                  "goog-gke-node-pool-provisioning-model": "on-demand"
+                },
+                "resource_manager_tags": {},
+                "secondary_boot_disks": [],
+                "service_account": "gke-ga110@stunning-hull-435611-a1.iam.gserviceaccount.com",
+                "shielded_instance_config": [
+                  {
+                    "enable_integrity_monitoring": true,
+                    "enable_secure_boot": false
+                  }
+                ],
+                "sole_tenant_config": [],
+                "spot": false,
+                "storage_pools": [],
+                "tags": [],
+                "taint": [],
+                "windows_node_config": [
+                  {
+                    "osversion": ""
+                  }
+                ],
+                "workload_metadata_config": []
+              }
+            ],
+            "node_locations": [],
+            "node_pool": [
+              {
+                "autoscaling": [
+                  {
+                    "location_policy": "BALANCED",
+                    "max_node_count": 1,
+                    "min_node_count": 1,
+                    "total_max_node_count": 0,
+                    "total_min_node_count": 0
+                  }
+                ],
+                "initial_node_count": 5,
+                "instance_group_urls": [
+                  "https://www.googleapis.com/compute/v1/projects/stunning-hull-435611-a1/zones/us-central1-a/instanceGroupManagers/gke-ga110-cluster-default-pool-3fa28861-grp"
+                ],
+                "managed_instance_group_urls": [
+                  "https://www.googleapis.com/compute/v1/projects/stunning-hull-435611-a1/zones/us-central1-a/instanceGroups/gke-ga110-cluster-default-pool-3fa28861-grp"
+                ],
+                "management": [
+                  {
+                    "auto_repair": true,
+                    "auto_upgrade": false
+                  }
+                ],
+                "max_pods_per_node": 110,
+                "name": "default-pool",
+                "name_prefix": "",
+                "network_config": [
+                  {
+                    "additional_node_network_configs": [],
+                    "additional_pod_network_configs": [],
+                    "create_pod_range": false,
+                    "enable_private_nodes": false,
+                    "network_performance_config": [],
+                    "pod_cidr_overprovision_config": [],
+                    "pod_ipv4_cidr_block": "10.96.0.0/14",
+                    "pod_range": "gke-ga110-cluster-pods-88c7a87e",
+                    "subnetwork": "projects/stunning-hull-435611-a1/regions/us-central1/subnetworks/default"
+                  }
+                ],
+                "node_config": [
+                  {
+                    "advanced_machine_features": [],
+                    "boot_disk": [
+                      {
+                        "disk_type": "pd-standard",
+                        "provisioned_iops": 0,
+                        "provisioned_throughput": 0,
+                        "size_gb": 16
+                      }
+                    ],
+                    "boot_disk_kms_key": "",
+                    "confidential_nodes": [],
+                    "containerd_config": [],
+                    "disk_size_gb": 16,
+                    "disk_type": "pd-standard",
+                    "effective_taints": [],
+                    "enable_confidential_storage": false,
+                    "ephemeral_storage_local_ssd_config": [],
+                    "fast_socket": [],
+                    "flex_start": false,
+                    "gcfs_config": [],
+                    "guest_accelerator": [],
+                    "gvnic": [],
+                    "host_maintenance_policy": [],
+                    "image_type": "UBUNTU_CONTAINERD",
+                    "kubelet_config": [
+                      {
+                        "allowed_unsafe_sysctls": [],
+                        "container_log_max_files": 0,
+                        "container_log_max_size": "",
+                        "cpu_cfs_quota": false,
+                        "cpu_cfs_quota_period": "",
+                        "cpu_manager_policy": "",
+                        "eviction_max_pod_grace_period_seconds": 0,
+                        "eviction_minimum_reclaim": [],
+                        "eviction_soft": [],
+                        "eviction_soft_grace_period": [],
+                        "image_gc_high_threshold_percent": 0,
+                        "image_gc_low_threshold_percent": 0,
+                        "image_maximum_gc_age": "",
+                        "image_minimum_gc_age": "",
+                        "insecure_kubelet_readonly_port_enabled": "FALSE",
+                        "max_parallel_image_pulls": 2,
+                        "pod_pids_limit": 0,
+                        "single_process_oom_kill": false
+                      }
+                    ],
+                    "labels": {
+                      "entorno": "arso",
+                      "practica": "10"
+                    },
+                    "linux_node_config": [],
+                    "local_nvme_ssd_block_config": [],
+                    "local_ssd_count": 0,
+                    "local_ssd_encryption_mode": "",
+                    "logging_variant": "DEFAULT",
+                    "machine_type": "e2-small",
+                    "max_run_duration": "",
+                    "metadata": {
+                      "block-project-ssh-keys": "false",
+                      "disable-legacy-endpoints": "true"
+                    },
+                    "min_cpu_platform": "",
+                    "node_group": "",
+                    "oauth_scopes": [
+                      "https://www.googleapis.com/auth/cloud-platform"
+                    ],
+                    "preemptible": false,
+                    "reservation_affinity": [],
+                    "resource_labels": {
+                      "goog-gke-node-pool-provisioning-model": "on-demand"
+                    },
+                    "resource_manager_tags": {},
+                    "secondary_boot_disks": [],
+                    "service_account": "gke-ga110@stunning-hull-435611-a1.iam.gserviceaccount.com",
+                    "shielded_instance_config": [
+                      {
+                        "enable_integrity_monitoring": true,
+                        "enable_secure_boot": false
+                      }
+                    ],
+                    "sole_tenant_config": [],
+                    "spot": false,
+                    "storage_pools": [],
+                    "tags": [],
+                    "taint": [],
+                    "windows_node_config": [
+                      {
+                        "osversion": ""
+                      }
+                    ],
+                    "workload_metadata_config": []
+                  }
+                ],
+                "node_count": 2,
+                "node_locations": [
+                  "us-central1-a"
+                ],
+                "placement_policy": [],
+                "queued_provisioning": [],
+                "upgrade_settings": [
+                  {
+                    "blue_green_settings": [],
+                    "max_surge": 1,
+                    "max_unavailable": 0,
+                    "strategy": "SURGE"
+                  }
+                ],
+                "version": "1.36.6-gke.1146000"
+              }
+            ],
+            "node_pool_auto_config": [
+              {
+                "linux_node_config": [],
+                "network_tags": [],
+                "node_kubelet_config": [
+                  {
+                    "insecure_kubelet_readonly_port_enabled": "FALSE"
+                  }
+                ],
+                "resource_manager_tags": {}
+              }
+            ],
+            "node_pool_defaults": [
+              {
+                "node_config_defaults": [
+                  {
+                    "containerd_config": [],
+                    "gcfs_config": [],
+                    "insecure_kubelet_readonly_port_enabled": "FALSE",
+                    "logging_variant": "DEFAULT"
+                  }
+                ]
+              }
+            ],
+            "node_version": "1.36.6-gke.1146000",
+            "notification_config": [
+              {
+                "pubsub": [
+                  {
+                    "enabled": false,
+                    "filter": [],
+                    "topic": ""
+                  }
+                ]
+              }
+            ],
+            "operation": null,
+            "pod_autoscaling": [
+              {
+                "hpa_profile": "PERFORMANCE"
+              }
+            ],
+            "private_cluster_config": [
+              {
+                "enable_private_endpoint": false,
+                "enable_private_nodes": false,
+                "master_global_access_config": [
+                  {
+                    "enabled": false
+                  }
+                ],
+                "master_ipv4_cidr_block": "",
+                "peering_name": "",
+                "private_endpoint": "10.128.0.12",
+                "private_endpoint_subnetwork": "",
+                "public_endpoint": "35.192.193.232"
+              }
+            ],
+            "private_ipv6_google_access": "",
+            "project": "stunning-hull-435611-a1",
+            "rbac_binding_config": [
+              {
+                "enable_insecure_binding_system_authenticated": true,
+                "enable_insecure_binding_system_unauthenticated": true
+              }
+            ],
+            "release_channel": [
+              {
+                "channel": "REGULAR"
+              }
+            ],
+            "remove_default_node_pool": true,
+            "resource_labels": {},
+            "resource_usage_export_config": [],
+            "secret_manager_config": [
+              {
+                "enabled": false
+              }
+            ],
+            "security_posture_config": [
+              {
+                "mode": "BASIC",
+                "vulnerability_mode": "VULNERABILITY_MODE_UNSPECIFIED"
+              }
+            ],
+            "self_link": "https://container.googleapis.com/v1/projects/stunning-hull-435611-a1/zones/us-central1-a/clusters/ga110-cluster",
+            "service_external_ips_config": [
+              {
+                "enabled": false
+              }
+            ],
+            "services_ipv4_cidr": "34.118.224.0/20",
+            "subnetwork": "projects/stunning-hull-435611-a1/regions/us-central1/subnetworks/default",
+            "terraform_labels": {
+              "goog-terraform-provisioned": "true"
+            },
+            "timeouts": null,
+            "tpu_ipv4_cidr_block": "",
+            "user_managed_keys_config": [],
+            "vertical_pod_autoscaling": [],
+            "workload_identity_config": []
+          },
+          "sensitive_attributes": [
+            [
+              {
+                "type": "get_attr",
+                "value": "master_auth"
+              },
+              {
+                "type": "index",
+                "value": {
+                  "value": 0,
+                  "type": "number"
+                }
+              },
+              {
+                "type": "get_attr",
+                "value": "client_key"
+              }
+            ]
+          ],
+          "identity_schema_version": 0,
+          "private": "eyJlMmJmYjczMC1lY2FhLTExZTYtOGY4OC0zNDM2M2JjN2M0YzAiOnsiY3JlYXRlIjoyNDAwMDAwMDAwMDAwLCJkZWxldGUiOjI0MDAwMDAwMDAwMDAsInJlYWQiOjI0MDAwMDAwMDAwMDAsInVwZGF0ZSI6MzYwMDAwMDAwMDAwMH0sInNjaGVtYV92ZXJzaW9uIjoiMiJ9"
+        }
+      ]
+    },
+    {
+      "mode": "managed",
+      "type": "google_container_node_pool",
+      "name": "primary_nodes",
+      "provider": "provider[\"registry.terraform.io/hashicorp/google\"]",
+      "instances": [
+        {
+          "schema_version": 1,
+          "attributes": {
+            "autoscaling": [
+              {
+                "location_policy": "BALANCED",
+                "max_node_count": 1,
+                "min_node_count": 1,
+                "total_max_node_count": 0,
+                "total_min_node_count": 0
+              }
+            ],
+            "cluster": "ga110-cluster",
+            "id": "projects/stunning-hull-435611-a1/locations/us-central1-a/clusters/ga110-cluster/nodePools/default-pool",
+            "initial_node_count": 5,
+            "instance_group_urls": [
+              "https://www.googleapis.com/compute/v1/projects/stunning-hull-435611-a1/zones/us-central1-a/instanceGroupManagers/gke-ga110-cluster-default-pool-3fa28861-grp"
+            ],
+            "location": "us-central1-a",
+            "managed_instance_group_urls": [
+              "https://www.googleapis.com/compute/v1/projects/stunning-hull-435611-a1/zones/us-central1-a/instanceGroups/gke-ga110-cluster-default-pool-3fa28861-grp"
+            ],
+            "management": [
+              {
+                "auto_repair": true,
+                "auto_upgrade": false
+              }
+            ],
+            "max_pods_per_node": 110,
+            "name": "default-pool",
+            "name_prefix": "",
+            "network_config": [
+              {
+                "additional_node_network_configs": [],
+                "additional_pod_network_configs": [],
+                "create_pod_range": false,
+                "enable_private_nodes": false,
+                "network_performance_config": [],
+                "pod_cidr_overprovision_config": [],
+                "pod_ipv4_cidr_block": "10.96.0.0/14",
+                "pod_range": "gke-ga110-cluster-pods-88c7a87e",
+                "subnetwork": "projects/stunning-hull-435611-a1/regions/us-central1/subnetworks/default"
+              }
+            ],
+            "node_config": [
+              {
+                "advanced_machine_features": [],
+                "boot_disk": [
+                  {
+                    "disk_type": "pd-standard",
+                    "provisioned_iops": 0,
+                    "provisioned_throughput": 0,
+                    "size_gb": 16
+                  }
+                ],
+                "boot_disk_kms_key": "",
+                "confidential_nodes": [],
+                "containerd_config": [],
+                "disk_size_gb": 16,
+                "disk_type": "pd-standard",
+                "effective_taints": [],
+                "enable_confidential_storage": false,
+                "ephemeral_storage_local_ssd_config": [],
+                "fast_socket": [],
+                "flex_start": false,
+                "gcfs_config": [],
+                "guest_accelerator": [],
+                "gvnic": [],
+                "host_maintenance_policy": [],
+                "image_type": "UBUNTU_CONTAINERD",
+                "kubelet_config": [
+                  {
+                    "allowed_unsafe_sysctls": [],
+                    "container_log_max_files": 0,
+                    "container_log_max_size": "",
+                    "cpu_cfs_quota": false,
+                    "cpu_cfs_quota_period": "",
+                    "cpu_manager_policy": "",
+                    "eviction_max_pod_grace_period_seconds": 0,
+                    "eviction_minimum_reclaim": [],
+                    "eviction_soft": [],
+                    "eviction_soft_grace_period": [],
+                    "image_gc_high_threshold_percent": 0,
+                    "image_gc_low_threshold_percent": 0,
+                    "image_maximum_gc_age": "",
+                    "image_minimum_gc_age": "",
+                    "insecure_kubelet_readonly_port_enabled": "FALSE",
+                    "max_parallel_image_pulls": 2,
+                    "pod_pids_limit": 0,
+                    "single_process_oom_kill": false
+                  }
+                ],
+                "labels": {
+                  "entorno": "arso",
+                  "practica": "10"
+                },
+                "linux_node_config": [],
+                "local_nvme_ssd_block_config": [],
+                "local_ssd_count": 0,
+                "local_ssd_encryption_mode": "",
+                "logging_variant": "DEFAULT",
+                "machine_type": "e2-small",
+                "max_run_duration": "",
+                "metadata": {
+                  "block-project-ssh-keys": "false",
+                  "disable-legacy-endpoints": "true"
+                },
+                "min_cpu_platform": "",
+                "node_group": "",
+                "oauth_scopes": [
+                  "https://www.googleapis.com/auth/cloud-platform"
+                ],
+                "preemptible": false,
+                "reservation_affinity": [],
+                "resource_labels": {
+                  "goog-gke-node-pool-provisioning-model": "on-demand"
+                },
+                "resource_manager_tags": {},
+                "secondary_boot_disks": [],
+                "service_account": "gke-ga110@stunning-hull-435611-a1.iam.gserviceaccount.com",
+                "shielded_instance_config": [
+                  {
+                    "enable_integrity_monitoring": true,
+                    "enable_secure_boot": false
+                  }
+                ],
+                "sole_tenant_config": [],
+                "spot": false,
+                "storage_pools": [],
+                "tags": [],
+                "taint": [],
+                "windows_node_config": [
+                  {
+                    "osversion": ""
+                  }
+                ],
+                "workload_metadata_config": []
+              }
+            ],
+            "node_count": 2,
+            "node_locations": [
+              "us-central1-a"
+            ],
+            "operation": null,
+            "placement_policy": [],
+            "project": "stunning-hull-435611-a1",
+            "queued_provisioning": [],
+            "timeouts": null,
+            "upgrade_settings": [
+              {
+                "blue_green_settings": [],
+                "max_surge": 1,
+                "max_unavailable": 0,
+                "strategy": "SURGE"
+              }
+            ],
+            "version": "1.36.6-gke.1146000"
+          },
+          "sensitive_attributes": [],
+          "identity_schema_version": 0,
+          "private": "eyJlMmJmYjczMC1lY2FhLTExZTYtOGY4OC0zNDM2M2JjN2M0YzAiOnsiY3JlYXRlIjoxODAwMDAwMDAwMDAwLCJkZWxldGUiOjE4MDAwMDAwMDAwMDAsInVwZGF0ZSI6MTgwMDAwMDAwMDAwMH0sInNjaGVtYV92ZXJzaW9uIjoiMSJ9",
+          "dependencies": [
+            "google_container_cluster.primary"
+          ]
+        }
+      ]
+    }
+  ],
+  "check_results": null
+}

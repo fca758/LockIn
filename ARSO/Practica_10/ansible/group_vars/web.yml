@@ -1,0 +1,12 @@
+# Versión de Filebeat: debe coincidir con la versión mayor del deployment.
+# Si Elastic Cloud es 9.x, pon filebeat_major: "9" y la versión exacta 9.x.y.
+filebeat_major: "8"
+filebeat_version: "8.19.26"
+
+# Ruta del access.log de Apache. Es un hostPath compartido en el nodo:
+# el pod de Apache escribe ahí y Filebeat lo lee en el mismo nodo.
+filebeat_input_path: "/var/log/apache2/access.log"
+
+# Nivel de log de Filebeat. Se cambia en la demo para forzar un rerender de la
+# plantilla y ver dispararse el handler (validación + reinicio del servicio).
+filebeat_log_level: "info"

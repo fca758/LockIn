@@ -1,0 +1,65 @@
+# Apartado 17 — VERSIÓN FINAL con persistencia.
+# Sustituye al manifiesto anterior con: kubectl apply -f mailserver-ga110-pvc.yaml
+#
+# La imagen guarda una copia semilla en /axigen/var-seed. El initContainer la
+# copia al PVC SOLO si aún no existe el dominio (primera vez); así no se pierden
+# las cuentas Ana/Pepe/María del apartado 12 ni los correos posteriores.
+# OJO: copiar el seed en cada arranque sobrescribe messages/00.hsf y borra el
+# correo recibido; por eso va protegido por `if [ ! -d ... ]`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailserver-ga110
+  labels:
+    app: mailserver-ga110
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mailserver-ga110
+  template:
+    metadata:
+      labels:
+        app: mailserver-ga110
+    spec:
+      securityContext:
+        fsGroup: 220
+      initContainers:
+        - name: seed-axigen
+          image: us-central1-docker.pkg.dev/stunning-hull-435611-a1/mailserver-ga110/mailserver-ga110:ga110
+          command: ["sh", "-c", "if [ ! -d /axigen/var/domains/prueba.org ]; then cp -a /axigen/var-seed/. /axigen/var/; fi; chown -R 220:220 /axigen/var"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "250m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: axigen-data
+              mountPath: /axigen/var
+      containers:
+        - name: mailserver
+          image: us-central1-docker.pkg.dev/stunning-hull-435611-a1/mailserver-ga110/mailserver-ga110:ga110
+          imagePullPolicy: Always
+          ports:
+            - name: smtp
+              containerPort: 25
+            - name: webmail
+              containerPort: 443
+            - name: webadmin
+              containerPort: 9000
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          volumeMounts:
+            - name: axigen-data
+              mountPath: /axigen/var
+      volumes:
+        - name: axigen-data
+          persistentVolumeClaim:
+            claimName: axigen-disk

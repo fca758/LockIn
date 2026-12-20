@@ -1,0 +1,52 @@
+# Apartado 20 — phpLDAPadmin expuesto por LoadBalancer en el puerto 443.
+# PHPLDAPADMIN_LDAP_HOSTS usa el DNS interno del Service ga110-openldap:
+# dentro del mismo namespace basta el nombre corto.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ga110-phpldapadmin
+  labels:
+    app: ga110-phpldapadmin
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ga110-phpldapadmin
+  template:
+    metadata:
+      labels:
+        app: ga110-phpldapadmin
+    spec:
+      containers:
+        - name: phpldapadmin
+          image: us-central1-docker.pkg.dev/stunning-hull-435611-a1/ldap-ga110/phpldapadmin-ga110:ga110
+          imagePullPolicy: Always
+          env:
+            - name: PHPLDAPADMIN_LDAP_HOSTS
+              value: "ga110-openldap"
+            - name: PHPLDAPADMIN_HTTPS
+              value: "true"
+          ports:
+            - name: https
+              containerPort: 443
+          # Igual que OpenLDAP: requests mínimos por el escaso margen del e2-small.
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ga110-phpldapadmin
+spec:
+  type: LoadBalancer
+  selector:
+    app: ga110-phpldapadmin
+  ports:
+    - name: https
+      port: 443
+      targetPort: 443

@@ -1,0 +1,23 @@
+# Apartado 16 — Service LoadBalancer con los cuatro puertos del enunciado.
+# 2525 -> 25 porque GCP bloquea el puerto 25 saliente para telnet remoto.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mailserver-ga110
+spec:
+  type: LoadBalancer
+  selector:
+    app: mailserver-ga110
+  ports:
+    - name: smtp
+      port: 25
+      targetPort: 25
+    - name: smtp-alt
+      port: 2525
+      targetPort: 25
+    - name: webmail
+      port: 443
+      targetPort: 443
+    - name: webadmin
+      port: 9000
+      targetPort: 9000

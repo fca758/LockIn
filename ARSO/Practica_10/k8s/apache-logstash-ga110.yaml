@@ -1,0 +1,192 @@
+# ============================================================================
+# Práctica 10 ARSO — Apache + Logstash (sidecar) con el MISMO hostPath
+# ============================================================================
+# Se aplica en el APARTADO 8, después de haber desplegado el Apache del
+# apartado 7. Reemplaza el Deployment apache-ga110 (mismo nombre) añadiendo
+# el contenedor Logstash, de forma que ambos ven exactamente el mismo
+# /var/log/apache2/access.log del nodo.
+#
+# El fichero de pipeline queda LITERALMENTE en /etc/logstash/conf.d/apache.conf
+# (el ConfigMap se monta como directorio en /etc/logstash/conf.d).
+#
+# Antes de aplicar hay que crear dos objetos con los datos del deployment de
+# Elastic Cloud (ver Guia, apartado 8):
+#
+#   kubectl create configmap elastic-config-ga110 \
+#
+#   kubectl create secret generic elastic-credentials-ga110 \
+#
+# Aplicar:
+#   kubectl apply -f k8s/apache-logstash-ga110.yaml
+# ============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logstash-apache-ga110
+  labels:
+    app: apache-ga110
+    practica: "10"
+data:
+  # Contenido literal pedido en el apartado 8, con la [ruta] resuelta y con
+  # la autenticación de Elastic Cloud añadida al output (usuario/contraseña
+  # y TLS son obligatorios en Elastic Cloud; el enunciado solo pone la URL).
+  apache.conf: |
+    input {
+      file {
+        path => "/var/log/apache2/access.log"
+        start_position => "beginning"
+        sincedb_path => "/var/log/apache2/.sincedb_logstash"
+      }
+    }
+    filter {
+      grok {
+        match => { "message" => "%{COMBINEDAPACHELOG}" }
+      }
+      date {
+        match => [ "timestamp", "dd/MMM/yyyy:HH:mm:ss Z" ]
+      }
+    }
+    output {
+      elasticsearch {
+        hosts => ["https://elastic-cloud-ga110-7df055.es.us-central1.gcp.cloud.es.io:443"]
+        user => "elastic"
+        password => "dHafvXigEda336tWP9QLXi7I"
+        ssl_enabled => true
+        data_stream => false
+        ilm_enabled => false
+        index => "logstash-%{+yyyy.MM.dd}"
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logstash-config-ga110
+  labels:
+    app: apache-ga110
+    practica: "10"
+data:
+  # La imagen oficial de Logstash lee por defecto /usr/share/logstash/pipeline.
+  # Aquí le decimos que lea el fichero literal del enunciado.
+  logstash.yml: |
+    path.config: "/etc/logstash/conf.d/apache.conf"
+    pipeline.workers: 1
+    pipeline.batch.size: 250
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apache-ga110
+  labels:
+    app: apache-ga110
+    practica: "10"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: apache-ga110
+  template:
+    metadata:
+      labels:
+        app: apache-ga110
+    spec:
+      initContainers:
+        - name: preparar-directorio-logs
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - >-
+              mkdir -p /var/log/apache2 &&
+              touch /var/log/apache2/access.log &&
+              chmod 0777 /var/log/apache2 &&
+              chmod 0666 /var/log/apache2/access.log
+          volumeMounts:
+            - name: apache-logs
+              mountPath: /var/log/apache2
+      containers:
+        - name: apache
+          image: httpd:2.4
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 80
+          volumeMounts:
+            - name: apache-config
+              mountPath: /usr/local/apache2/conf/httpd.conf
+              subPath: httpd.conf
+            - name: apache-index
+              mountPath: /usr/local/apache2/htdocs/index.html
+              subPath: index.html
+            - name: apache-logs
+              mountPath: /var/log/apache2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 3
+            periodSeconds: 10
+
+        - name: logstash
+          image: docker.elastic.co/logstash/logstash:8.19.26   # <-- misma major que Elastic Cloud
+          imagePullPolicy: IfNotPresent
+          args: ["-f", "/etc/logstash/conf.d/apache.conf"]
+          env:
+            # Heap pequeño: e2-small tiene 2 GB y el nodo ya ejecuta DaemonSets.
+            - name: LS_JAVA_OPTS
+              value: "-Xms192m -Xmx320m"
+          volumeMounts:
+            - name: logstash-config
+              mountPath: /usr/share/logstash/config/logstash.yml
+              subPath: logstash.yml
+            - name: logstash-pipeline
+              mountPath: /etc/logstash/conf.d
+            - name: apache-logs
+              mountPath: /var/log/apache2
+          resources:
+            requests:
+              cpu: 200m
+              memory: 384Mi
+            limits:
+              memory: 900Mi
+
+      volumes:
+        - name: apache-config
+          configMap:
+            name: apache-config-ga110
+        - name: apache-index
+          configMap:
+            name: apache-index-ga110
+        - name: apache-logs
+          hostPath:
+            path: /var/log/apache2
+            type: DirectoryOrCreate
+        - name: logstash-config
+          configMap:
+            name: logstash-config-ga110
+        - name: logstash-pipeline
+          configMap:
+            name: logstash-apache-ga110
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apache-ga110
+  labels:
+    app: apache-ga110
+    practica: "10"
+spec:
+  type: NodePort
+  selector:
+    app: apache-ga110
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      nodePort: 30080

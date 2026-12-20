@@ -1,0 +1,14 @@
+# Inventario de ejemplo. El fichero real se genera con
+# scripts/generar-inventory.sh y se copia a la MV terraform-ga110.
+[web]
+nodo1 ansible_host=10.128.0.2
+nodo2 ansible_host=10.128.0.3
+nodo3 ansible_host=10.128.0.4
+nodo4 ansible_host=10.128.0.5
+nodo5 ansible_host=10.128.0.6
+
+[web:vars]
+ansible_user=ansible
+ansible_ssh_private_key_file=/home/ga110/.ssh/ansible-p10
+ansible_python_interpreter=/usr/bin/python3
+ansible_ssh_common_args=-o StrictHostKeyChecking=no

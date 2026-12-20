@@ -1,0 +1,22 @@
+# Apartado 20 — dos PVC para OpenLDAP: base de datos y configuración slapd.d
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ldap-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ldap-config
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi

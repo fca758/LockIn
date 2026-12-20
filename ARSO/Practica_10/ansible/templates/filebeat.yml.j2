@@ -1,0 +1,21 @@
+# Plantilla Jinja2 de /etc/filebeat/filebeat.yml
+# Se renderiza con las variables de group_vars/all.yml, group_vars/web.yml y secrets.yml.
+filebeat.inputs:
+  - type: filestream
+    id: apache-access-ga110
+    enabled: true
+    paths:
+      - {{ filebeat_input_path }}
+
+output.elasticsearch:
+  hosts: ["{{ elasticsearch_url }}"]
+  username: "{{ elastic_user }}"
+  password: "{{ elastic_password }}"
+  ssl.enabled: true
+
+setup.kibana:
+  host: "{{ kibana_url }}"
+  username: "{{ elastic_user }}"
+  password: "{{ elastic_password }}"
+
+logging.level: {{ filebeat_log_level }}

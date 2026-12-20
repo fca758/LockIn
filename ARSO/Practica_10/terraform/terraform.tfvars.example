@@ -1,0 +1,4 @@
+# Copia este fichero a terraform.tfvars y ajusta el SA de los nodos.
+project_id = "stunning-hull-435611-a1"
+
+node_service_account = "gke-ga110@stunning-hull-435611-a1.iam.gserviceaccount.com"

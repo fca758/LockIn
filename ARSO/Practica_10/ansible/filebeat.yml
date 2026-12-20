@@ -1,0 +1,86 @@
+---
+# Playbook final (apartados 5-7): instala Filebeat en los 5 nodos web,
+# genera /etc/filebeat/filebeat.yml desde una plantilla Jinja2 y valida
+# la configuración con "filebeat test config" en un handler.
+#
+# Uso:
+#   ansible-playbook -i inventory.ini filebeat.yml
+#
+# Requiere:
+#   group_vars/all.yml  (endpoints de Elastic Cloud)
+#   group_vars/web.yml  (versión de Filebeat y ruta del access.log)
+#   secrets.yml         (contraseña del usuario elastic)
+
+- name: Instalar y configurar Filebeat en los nodos web
+  hosts: web
+  become: true
+  vars_files:
+    - secrets.yml
+
+  tasks:
+    - name: Instalar dependencias del repositorio APT
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - gnupg
+          - python3-debian
+        state: present
+        update_cache: true
+
+    - name: Añadir la clave GPG de Elastic
+      ansible.builtin.get_url:
+        url: https://artifacts.elastic.co/GPG-KEY-elasticsearch
+        dest: /usr/share/keyrings/elastic-keyring.asc
+        mode: "0644"
+
+    - name: Añadir el repositorio APT de Elastic
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/elastic-keyring.asc] https://artifacts.elastic.co/packages/{{ filebeat_major }}.x/apt stable main"
+        filename: "elastic-{{ filebeat_major }}"
+        state: present
+
+    - name: Instalar Filebeat en la versión fijada
+      ansible.builtin.apt:
+        name: "filebeat={{ filebeat_version }}"
+        state: present
+        update_cache: true
+        allow_downgrade: true
+
+    - name: Generar /etc/filebeat/filebeat.yml desde la plantilla Jinja2
+      ansible.builtin.template:
+        src: templates/filebeat.yml.j2
+        dest: /etc/filebeat/filebeat.yml
+        owner: root
+        group: root
+        mode: "0600"
+      notify: Validar y reiniciar Filebeat
+
+    - name: Habilitar y arrancar el servicio Filebeat
+      ansible.builtin.systemd:
+        name: filebeat
+        enabled: true
+        state: started
+
+    - name: Cargar la plantilla de índice y la política ILM
+      ansible.builtin.command: filebeat setup --index-management
+      register: filebeat_setup
+      changed_when: false
+      failed_when: false
+
+    - name: Comprobar la conectividad con Elasticsearch
+      ansible.builtin.command: filebeat test output
+      register: filebeat_output
+      changed_when: false
+      failed_when: filebeat_output.rc != 0
+
+  handlers:
+    - name: Validar y reiniciar Filebeat
+      ansible.builtin.command: filebeat test config
+      register: filebeat_test
+      changed_when: true
+      notify: Reiniciar Filebeat
+
+    - name: Reiniciar Filebeat
+      ansible.builtin.systemd:
+        name: filebeat
+        state: restarted

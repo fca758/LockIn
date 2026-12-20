@@ -1,0 +1,203 @@
+# ============================================================================
+# Práctica 10 ARSO — Apache httpd con access.log en un hostPath del nodo
+# ============================================================================
+# Este manifiesto se aplica en el APARTADO 7 para que Filebeat (instalado por
+# Ansible en los nodos) tenga un access.log real que leer.
+#
+# Piezas:
+#   - ConfigMap apache-config-ga110 : httpd.conf propio (CustomLog a fichero).
+#   - ConfigMap apache-index-ga110  : página index.html identificativa.
+#   - Deployment apache-ga110       : 1 réplica de httpd:2.4.
+#   - Service apache-ga110          : NodePort 30080 (sin balanceador = 0 €).
+#
+# El directorio /var/log/apache2 es un hostPath: existe EN EL NODO, no dentro
+# del contenedor. Así Filebeat (que corre en el nodo) y Logstash (sidecar del
+# apartado 8) leen exactamente el mismo fichero.
+#
+# Aplicar:
+#   kubectl apply -f k8s/apache-ga110.yaml
+# ============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: apache-config-ga110
+  labels:
+    app: apache-ga110
+    practica: "10"
+data:
+  httpd.conf: |
+    ServerRoot "/usr/local/apache2"
+    Listen 80
+
+    LoadModule mpm_event_module modules/mod_mpm_event.so
+    LoadModule authz_core_module modules/mod_authz_core.so
+    LoadModule authz_host_module modules/mod_authz_host.so
+    LoadModule dir_module modules/mod_dir.so
+    LoadModule mime_module modules/mod_mime.so
+    LoadModule log_config_module modules/mod_log_config.so
+    LoadModule unixd_module modules/mod_unixd.so
+    LoadModule alias_module modules/mod_alias.so
+    LoadModule autoindex_module modules/mod_autoindex.so
+
+    ServerName localhost
+    User www-data
+    Group www-data
+
+    DocumentRoot "/usr/local/apache2/htdocs"
+    <Directory "/usr/local/apache2/htdocs">
+        Options Indexes FollowSymLinks
+        AllowOverride None
+        Require all granted
+    </Directory>
+
+    <IfModule dir_module>
+        DirectoryIndex index.html
+    </IfModule>
+
+    <Files ".ht*">
+        Require all denied
+    </Files>
+
+    # ------------------------------------------------------------------
+    # ESTA es la línea que responde a la pregunta del vídeo 3:
+    # la ruta del access.log es /var/log/apache2/access.log
+    # ------------------------------------------------------------------
+    ErrorLog /var/log/apache2/error.log
+    LogLevel warn
+
+    <IfModule log_config_module>
+        LogFormat "%h %l %u %t \"%r\" %>s %b \"%{Referer}i\" \"%{User-Agent}i\"" combined
+        LogFormat "%h %l %u %t \"%r\" %>s %b" common
+        CustomLog /var/log/apache2/access.log combined
+    </IfModule>
+
+    <IfModule mime_module>
+        TypesConfig conf/mime.types
+        AddType application/x-compress .Z
+        AddType application/x-gzip .gz .tgz
+    </IfModule>
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: apache-index-ga110
+  labels:
+    app: apache-ga110
+    practica: "10"
+data:
+  index.html: |
+    <!doctype html>
+    <html lang="es">
+      <head>
+        <meta charset="utf-8">
+        <title>ARSO Practica 10 - ga110</title>
+        <style>
+          body { font-family: system-ui, sans-serif; background:#0f172a; color:#e2e8f0;
+                 display:flex; align-items:center; justify-content:center; height:100vh; margin:0; }
+          .card { text-align:center; padding:2rem 3rem; border:1px solid #334155; border-radius:16px;
+                  background:#1e293b; }
+          h1 { margin:0 0 .5rem; color:#38bdf8; }
+          code { color:#fbbf24; }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <h1>Servidor Apache de la Practica 10</h1>
+          <p>ARSO &middot; login <code>ga110</code></p>
+          <p>Esta pagina genera entradas en <code>/var/log/apache2/access.log</code></p>
+        </div>
+      </body>
+    </html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apache-ga110
+  labels:
+    app: apache-ga110
+    practica: "10"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: apache-ga110
+  template:
+    metadata:
+      labels:
+        app: apache-ga110
+    spec:
+      # El hostPath lo crea kubelet como root:root 0755. Este initContainer
+      # lo deja escribible para que Logstash pueda guardar su sincedb y para
+      # que no haya problemas si cambia el UID del proceso. También crea el
+      # access.log vacío: así el input "file" de Logstash siempre encuentra el
+      # fichero aunque arranque antes que Apache.
+      initContainers:
+        - name: preparar-directorio-logs
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - >-
+              mkdir -p /var/log/apache2 &&
+              touch /var/log/apache2/access.log &&
+              chmod 0777 /var/log/apache2 &&
+              chmod 0666 /var/log/apache2/access.log
+          volumeMounts:
+            - name: apache-logs
+              mountPath: /var/log/apache2
+      containers:
+        - name: apache
+          image: httpd:2.4
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 80
+          volumeMounts:
+            - name: apache-config
+              mountPath: /usr/local/apache2/conf/httpd.conf
+              subPath: httpd.conf
+            - name: apache-index
+              mountPath: /usr/local/apache2/htdocs/index.html
+              subPath: index.html
+            - name: apache-logs
+              mountPath: /var/log/apache2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 3
+            periodSeconds: 10
+      volumes:
+        - name: apache-config
+          configMap:
+            name: apache-config-ga110
+        - name: apache-index
+          configMap:
+            name: apache-index-ga110
+        - name: apache-logs
+          hostPath:
+            path: /var/log/apache2
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apache-ga110
+  labels:
+    app: apache-ga110
+    practica: "10"
+spec:
+  type: NodePort
+  selector:
+    app: apache-ga110
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      nodePort: 30080

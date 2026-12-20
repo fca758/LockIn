@@ -1,0 +1,11 @@
+# Apartado 5 — disco dinámico para Nginx (30 Gi, tal como pide el enunciado)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nginx-disk
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 30Gi
