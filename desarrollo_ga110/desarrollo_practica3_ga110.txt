@@ -1,0 +1,395 @@
+PRÁCTICA 3 ARSO — DESARROLLO PASO A PASO (DETALLADO, CONSOLA WEB + SSH)
+======================================================================
+Alumno/sufijo: ga110
+Proyecto GCP: arso-lab-ga110-2 (o el proyecto con facturación)
+Zona: us-central1-a | Región: us-central1
+Cuenta: la del proyecto; compartir con jsanjuan@ual.es como Propietario
+Fecha guía: 2026-12-20
+Fuente: ARSO/Práctica_3_2026-27.pdf
+
+OBJETIVO
+--------
+Administrar almacenamiento y seguridad en Ubuntu cloud: particiones Linux y LVM,
+copias automáticas con rotación, usuarios/grupos/cuotas, shellinabox, VPN WireGuard,
+recuperación ante fallo, compartir un snapshot con otro proyecto y montar RAID 5
+persistente.
+
+REGLA DE ORO
+------------
+- Consola web para MVs, discos, snapshots, imágenes, firewall e IAM.
+- SSH para todo lo que pasa dentro de la MV; terminal local solo para claves y gcloud.
+- "login" -> "ga110" en TODOS los nombres.
+- Los ficheros de copia van DIRECTAMENTE en la raíz de cada volumen, NO en subdirectorios.
+- Apagar/borrar recursos al terminar: 9 discos de 10 GB facturan aunque estén parados.
+
+NOMBRES (login = ga110)
+-----------------------
+  MV principal:    mv-principal-ga110
+  MV recuperada:   mv-secundaria-ga110
+  grupos:          estudiantes, profesores
+  usuarios:        estudiante-A, profesor-A
+  backup:          vol-cs1-ga110 (partición Linux), vol-cs2-ga110 (LVM)
+  script:          /home/ubuntu/copia_seguridad.sh
+  RAID 5:          vol-a-ga110, vol-b-ga110, vol-c-ga110 -> /mnt/raid5
+  VPN:             WireGuard, UDP 51820, interfaz wg0
+  imagen compartida: imagen-cs2-ga110 (desde snapshot vol-cs2)
+
+POR QUÉ ESTA PRÁCTICA "FUNCIONA" (idea clave para argumentar)
+-------------------------------------------------------------
+- /etc/skel es la plantilla que adduser copia al crear un usuario: poner ahí
+  "documentos" y "trabajo" hace que CADA usuario nuevo nazca con esas carpetas.
+- Cuotas con soft < hard: el soft avisa, el hard bloquea. Si soft = 450 MB y hard =
+  500 MB, al pasar de 450 MB "quedan 50 MB libres" -> preaviso. Eso es lo que pide el PDF.
+- Partición Linux vs LVM: la partición es fija; LVM permite redimensionar, crear
+  snapshots lógicos y agrupar varios discos. Para copias con rotación, LVM es más flexible.
+- RAID 5 con 3 discos de 10 GB -> espacio útil (N-1)*10 = 20 GB; el tercero es paridad.
+- WireGuard crea un túnel cifrado: la MV sin IP pública es alcanzable por su IP privada
+  SOLO desde dentro del túnel. Sin VPN, la ruta a esa red no existe en el cliente.
+
+*********************************************************
+BLOQUE 0 — PREPARACIÓN
+*********************************************************
+
+0.1 PROYECTO, PROFESOR Y FACTURACIÓN
+  IAM -> Conceder acceso -> jsanjuan@ual.es, rol Propietario (Owner).
+  Facturación -> verificar cuenta vinculada (sin ella: 403).
+
+0.2 RED Y FIREWALL (consola)
+  Usamos la red net-ga110 / subnet-ga110 (10.0.0.0/24) de la P1, o la red default si
+  ya no existe. Reglas mínimas:
+    allow-ssh-ga110: tcp:22, etiqueta linux-ssh, origen TU_IP/32 (o 0.0.0.0/0 en lab)
+    allow-shellinabox-ga110: tcp:80, etiqueta shellinabox-ga110
+    allow-vpn-ga110: udp:51820, etiqueta vpn-ga110, origen 0.0.0.0/0
+  Equivalente:
+    gcloud compute firewall-rules create allow-vpn-ga110 --network=default \
+      --direction=INGRESS --action=ALLOW --rules=udp:51820 \
+      --source-ranges=0.0.0.0/0 --target-tags=vpn-ga110
+
+0.3 LIMPIEZA PREVIA
+  Borrar MVs, discos e imágenes anteriores. NO tocar red default ni default-*.
+
+*********************************************************
+BLOQUE 1 — MV PRINCIPAL Y ACTUALIZACIÓN (apdos 1-2)
+*********************************************************
+
+1.1 CREAR mv-principal-ga110 (consola)
+  Ubuntu 22.04 LTS, e2-small (e2-micro se queda corta con VPN + copias), 10 GB,
+  us-central1-a, red net-ga110/subnet-ga110, IP externa efímera.
+  Etiquetas: linux-ssh, shellinabox-ga110, vpn-ga110.
+  Metadatos > Claves SSH: ubuntu:ssh-rsa ...
+  ACCESO POR CONTRASEÑA (lo pide el enunciado):
+    ssh -i usuario-ubuntu-ga110.pem ubuntu@<IP_EXTERNA>
+    sudo passwd ubuntu
+    echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/00-password-auth.conf
+    sudo systemctl restart ssh
+  Probar desde local: ssh ubuntu@<IP_EXTERNA> (pedirá contraseña).
+  Comprobar espacio: df -h
+
+1.2 ACTUALIZAR (SSH)
+  sudo apt update && sudo apt upgrade -y
+  sudo apt install -y quota mdadm shellinabox wireguard tar cron
+  sudo reboot
+
+1.3 PREGUNTAS DEL PDF: nslookup
+  - ¿A qué paquete pertenece /usr/bin/nslookup si está corrupto?
+      dpkg -S /usr/bin/nslookup       # -> dnsutils
+      dpkg -V dnsutils                # verifica ficheros corruptos
+  - ¿Cómo se reinstala?
+      sudo apt install --reinstall dnsutils
+    (Si el fichero ni existe: sudo apt purge dnsutils && sudo apt install -y dnsutils.)
+
+*********************************************************
+BLOQUE 2 — USUARIOS, GRUPOS, PERMISOS Y CUOTAS (apdos 3-5)
+*********************************************************
+
+2.1 GRUPOS Y DIRECTORIOS (SSH)
+  sudo groupadd estudiantes
+  sudo groupadd profesores
+  sudo mkdir -p /opt/privado /opt/publico
+
+  # privado: lectura/escritura SOLO para profesores, nadie más entra
+  sudo chgrp profesores /opt/privado
+  sudo chmod 2770 /opt/privado       # el 2 (setgid) hace que los ficheros nuevos hereden el grupo
+
+  # público: todos pueden leer; los profesores además escriben
+  sudo chgrp profesores /opt/publico
+  sudo chmod 2775 /opt/publico
+  Comprobar: ls -ld /opt/privado /opt/publico
+
+2.2 CUOTA DE 500 MB CON PREAVISO A 50 MB (apdo 4)
+  sudo nano /etc/fstab
+  Añadir "usrquota,grpquota" a la línea de la raíz (la que monta "/"):
+    UUID=...  /  ext4  defaults,usrquota,grpquota  0  1
+  Aplicar:
+    sudo mount -o remount /
+    sudo quotacheck -cugm /
+    sudo quotaon -av
+  Asignar la cuota al GRUPO estudiantes:
+    sudo edquota -g estudiantes
+  Poner en la línea del sistema de ficheros:
+    blocks  soft=450000  hard=500000   (KB)   -> 450 MB soft, 500 MB hard
+  (con hard = 500 MB y soft = 450 MB, al superar 450 MB solo quedan 50 MB libres: el aviso.)
+    sudo edquota -t                  # periodo de gracia, p. ej. 7 days
+    sudo edquota -g profesores       # sin límites (o los que quieras)
+  Verificar:
+    sudo repquota -a
+    warnquota                        # envía el aviso (instala sudo apt install quota)
+
+2.3 SHELLINABOX + PLANTILLA /etc/skel (apdo 5)
+  Configurar shellinabox en el puerto 80 (misma trampa que en la P1):
+    sudo nano /etc/default/shellinabox
+      SHELLINABOX_PORT=80
+      SHELLINABOX_ARGS="--no-beep --disable-ssl"
+    sudo systemctl restart shellinabox && sudo systemctl enable shellinabox
+    sudo setcap 'cap_net_bind_service=+ep' $(which shellinaboxd)   # solo si no arranca
+
+  Plantilla para usuarios nuevos. Ahora, DESDE shellinabox (http://IP/):
+    sudo mkdir -p /etc/skel/documentos /etc/skel/trabajo
+    echo "Bienvenido" | sudo tee /etc/skel/documentos/README.txt
+  Crear usuarios (también desde shellinabox, para demostrar que funciona):
+    sudo useradd -m -s /bin/bash -G estudiantes estudiante-A
+    sudo passwd estudiante-A
+    sudo useradd -m -s /bin/bash -G profesores profesor-A
+    sudo passwd profesor-A
+  Comprobar:
+    ls -la /home/estudiante-A/       # documentos/ y trabajo/ aparecen solos (gracias a /etc/skel)
+
+  PREGUNTAS DEL PDF (respuestas):
+  - "¿Qué nuevas entradas aparecen en /etc/group?" estudiantes y profesores, con sus GID,
+    y los usuarios estudiante-A/profesor-A como miembros.
+  - "¿Cómo se conceden privilegios de administrador a profesores?"
+      sudo usermod -aG sudo profesor-A
+    o, para TODO el grupo, añadir en /etc/sudoers (con visudo):
+      %profesores ALL=(ALL:ALL) ALL
+  - "¿Qué nuevas líneas aparecen en /etc/passwd? ¿Se modifica algún archivo más?"
+    Una línea por usuario con uid/gid/home/shell. También cambian /etc/shadow
+    (contraseñas), /etc/group y /etc/gshadow (grupos) y se crea /home/<usuario> desde /etc/skel.
+  - "Ejemplo de umask":
+      umask 027            # ficheros 640, directorios 750
+      touch ejemplo && mkdir ejemplodir && ls -ld ejemplo ejemplodir
+    Con umask 000 los ficheros salen 666 y los directorios 777; con 027, 640 y 750.
+
+*********************************************************
+BLOQUE 3 — VOLÚMENES DE COPIA: PARTICIÓN Linux + LVM (apdos 6-8)
+*********************************************************
+
+3.1 CREAR Y ADJUNTAR LOS DOS DISCOS (consola)
+  Crear vol-cs1-ga110 y vol-cs2-ga110, 10 GB cada uno, estándar, us-central1-a,
+  y adjuntarlos a mv-principal-ga110 (/dev/sdb y /dev/sdc).
+
+3.2 vol-cs1-ga110: PARTICIÓN TIPO LINUX
+  sudo fdisk /dev/sdb
+    n -> p -> 1 -> Enter -> Enter ; t -> 83 (Linux) ; w
+  sudo mkfs.ext4 /dev/sdb1
+  sudo mkdir -p /mnt/vol-cs1-ga110
+  echo "UUID=$(sudo blkid -s UUID -o value /dev/sdb1) /mnt/vol-cs1-ga110 ext4 defaults,nofail 0 2" \
+    | sudo tee -a /etc/fstab
+  sudo mount -a
+
+3.3 vol-cs2-ga110: PARTICIÓN LVM
+  sudo pvcreate /dev/sdc
+  sudo vgcreate vg_cs /dev/sdc
+  sudo lvcreate -L 9G -n lv_cs vg_cs
+  sudo mkfs.ext4 /dev/mapper/vg_cs-lv_cs
+  sudo mkdir -p /mnt/vol-cs2-ga110
+  echo "UUID=$(sudo blkid -s UUID -o value /dev/mapper/vg_cs-lv_cs) /mnt/vol-cs2-ga110 ext4 defaults,nofail 0 2" \
+    | sudo tee -a /etc/fstab
+  sudo mount -a
+  findmnt /mnt/vol-cs1-ga110 /mnt/vol-cs2-ga110
+
+3.4 SCRIPT DE COPIA CON ROTACIÓN (apdo 7)
+  sudo nano /home/ubuntu/copia_seguridad.sh
+  Pegar:
+
+    #!/usr/bin/env bash
+    # Copia diaria de /home a ambos volúmenes, con rotación por espacio.
+    set -u
+    DIA=$(date +%d_%m_%Y)
+    NOMBRE="copia-ga110-${DIA}.tar.gz"
+    DEST1="/mnt/vol-cs1-ga110"
+    DEST2="/mnt/vol-cs2-ga110"
+    UMBRAL_KB=102400          # dejar al menos 100 MB libres antes de hacer la copia
+
+    tar -czf "${DEST1}/${NOMBRE}" -C / home  || exit 1
+    cp "${DEST1}/${NOMBRE}" "${DEST2}/${NOMBRE}" || exit 1
+
+    for D in "$DEST1" "$DEST2"; do
+      # Mientras falte espacio, borramos la copia MÁS ANTIGUA.
+      while [ "$(df -Pk "$D" | awk 'NR==2{print $4}')" -lt "$UMBRAL_KB" ]; do
+        VIEJA=$(ls -1t "$D"/copia-ga110-*.tar.gz 2>/dev/null | tail -1)
+        [ -n "$VIEJA" ] && rm -f "$VIEJA" || break
+      done
+    done
+    echo "$(date) copia $NOMBRE terminada" >> /var/log/copia-ga110.log
+
+  sudo chmod +x /home/ubuntu/copia_seguridad.sh
+sudo crontab -e
+  0 1 * * * TZ=Europe/Madrid /home/ubuntu/copia_seguridad.sh
+  (o export TZ=Europe/Madrid dentro del script: la hora pedida es la de la UAL.)
+
+  Probar sin esperar: sudo /home/ubuntu/copia_seguridad.sh
+  Ver: ls -lh /mnt/vol-cs1-ga110 /mnt/vol-cs2-ga110 ; tail /var/log/copia-ga110.log
+
+3.5 CAPTURA DE LA TOPOLOGÍA (apdo 8)
+  Copiar Topologia-ga110.jpg DIRECTAMENTE en la raíz de los dos volúmenes:
+    sudo cp Topologia-ga110.jpg /mnt/vol-cs1-ga110/
+    sudo cp Topologia-ga110.jpg /mnt/vol-cs2-ga110/
+  (El PDF insiste: no crear subdirectorios.)
+
+3.6 RESPUESTAS A LAS PREGUNTAS DE REDIMENSIONADO
+  - "¿Ventajas/inconvenientes de redimensionar MV frente a volúmenes?" La MV cambia
+    CPU/RAM (hay que pararla; GCP permite cambiar el tipo, incluso a uno menor, dentro
+    de los límites de la plataforma). El volumen solo crece y es independiente: puedes
+    ampliar espacio sin tocar la MV. Un volumen NO se puede asociar a dos MVs a la vez
+    en lectura/escritura.
+  - "¿Permite volver a un tipo con menos recursos?" Sí, parando la MV, mientras el tipo
+    destino tenga suficientes recursos para el disco/memoria; no se puede bajar por
+    debajo del mínimo ni "reducir" un disco.
+  - "¿Diferencias entre partición Linux y LVM Linux?" La partición es un bloque fijo:
+    redimensionarla es delicado. LVM permite ampliar el LV, añadir discos al VG,
+    hacer snapshots lógicos y mover datos entre PV. Por eso el vol-cs2 es LVM.
+
+*********************************************************
+BLOQUE 4 — VPN WireGuard (apdos 9-13)
+*********************************************************
+
+4.1 INSTALAR Y GENERAR CLAVES (en mv-principal-ga110)
+  sudo apt install -y wireguard
+  wg genkey | sudo tee /etc/wireguard/server_private.key
+  sudo chmod 600 /etc/wireguard/server_private.key
+  sudo cat /etc/wireguard/server_private.key | wg pubkey > /tmp/server_public.key
+
+4.2 CONFIGURAR /etc/wireguard/wg0.conf (servidor)
+  sudo nano /etc/wireguard/wg0.conf:
+
+    [Interface]
+    Address = 10.9.0.1/24
+    ListenPort = 51820
+    PrivateKey = <CONTENIDO_de_server_private.key>
+    PostUp   = sysctl -w net.ipv4.ip_forward=1
+    PostUp   = iptables -t nat -A POSTROUTING -s 10.9.0.0/24 -o ens4 -j MASQUERADE
+    PostDown = iptables -t nat -D POSTROUTING -s 10.9.0.0/24 -o ens4 -j MASQUERADE
+
+  (ens4 es la NIC en GCP; compruébala con ip a.)
+
+4.3 FIREWALL GCP Y REENVÍO
+  Regla allow-vpn-ga110 (udp:51820, tag vpn-ga110) ya creada en el bloque 0.
+  sudo sysctl -w net.ipv4.ip_forward=1
+  Para que sobreviva al reinicio:
+    echo "net.ipv4.ip_forward=1" | sudo tee -a /etc/sysctl.conf
+
+4.4 CLIENTE (en tu equipo local)
+  wg genkey | tee client_private.key | wg pubkey > client_public.key
+  En el SERVIDOR añadir el par:
+    sudo wg set wg0 peer <client_public.key> allowed-ips 10.9.0.2/32
+  Fichero client.conf en tu local:
+    [Interface]
+    Address = 10.9.0.2/24
+    PrivateKey = <client_private.key>
+    DNS = 8.8.8.8
+    [Peer]
+    PublicKey = <server_public.key>
+    Endpoint = <IP_EXTERNA_MV>:51820
+    AllowedIPs = 10.9.0.0/24, 10.0.0.0/24
+    PersistentKeepalive = 25
+  Transferir de forma segura (scp). Arrancar:
+    sudo systemctl enable --now wg-quick@wg0      # servidor
+    sudo wg-quick up ./client.conf                # cliente (o ponerlo en /etc/wireguard)
+
+4.5 DEMOSTRACIONES (lo que pide el vídeo)
+  - sudo wg show -> "latest handshake" y transfer rx/tx: túnel establecido.
+  - curl ifconfig.me ANTES y DESPUÉS: antes sale la IP del cliente; después, si
+    AllowedIPs incluye 0.0.0.0/0, sale la IP pública de la MV. Con la configuración
+    de arriba (solo redes privadas) la IP pública no cambia: explica que el túnel
+    solo enruta las redes privadas, y que para "todo por la VPN" se usa 0.0.0.0/0.
+  - Sin VPN: ping 10.0.0.x (MV privada) falla. Con VPN: funciona y `ip route`
+    muestra la nueva ruta vía wg0.
+  - Simular caída: sudo wg-quick down wg0 en el cliente -> el acceso privado deja
+    de funcionar. Riesgo de dejarla siempre conectada: todo el tráfico pasa por la
+    MV (punto único de fallo y consumo), y cualquiera con la clave entra a la LAN.
+  - scp un fichero a una MV privada por la VPN: va cifrado dentro del túnel, a
+    diferencia de enviarlo directamente por Internet.
+  - traceroute 8.8.8.8 antes/después: con 0.0.0.0/0 el primer salto es 10.9.0.1
+    (wg0), demostrando que el tráfico entra cifrado en el túnel.
+
+*********************************************************
+BLOQUE 5 — RECUPERACIÓN Y COLABORACIÓN (apdos 14-15)
+*********************************************************
+
+5.1 MV DE REEMPLAZO (apdo 14)
+  Detener mv-principal-ga110 (simular fallo).
+  Crear mv-secundaria-ga110: Ubuntu 22.04, e2-small, IP externa, acceso SSH por
+  contraseña, etiquetas linux-ssh. Adjuntar vol-cs1-ga110 (desasociarlo antes de la
+  principal) y montarlo en /mnt/vol-cs1-ga110 con su UUID en /etc/fstab.
+  Verificar que aparecen las copias copia-ga110-*.tar.gz y Topologia-ga110.jpg.
+  AUTOMATIZAR (pregunta del PDF): crear una imagen de mv-principal, un script de
+  arranque (startup-script) que monte los volúmenes y restaure la última copia, y
+  una plantilla de instancia + grupo de instancias administrado (MIG) que levante
+  una MV nueva sola cuando la anterior deje de responder.
+
+5.2 COMPARTIR SNAPSHOT CON OTRO PROYECTO (apdo 15)
+  En tu proyecto:
+    gcloud compute snapshots create snap-cs2-ga110 --source-disk=vol-cs2-ga110 --zone=us-central1-a
+    gcloud compute images create imagen-cs2-ga110 --source-snapshot=snap-cs2-ga110
+    gcloud compute images add-iam-policy-binding imagen-cs2-ga110 \
+      --member='user:COMPANERO@ual.es' --role='roles/compute.imageUser'
+  En el proyecto del compañero:
+    gcloud compute disks create vol-cs2-loginX \
+      --image=imagen-cs2-ga110 --image-project=TU_PROYECTO --zone=us-central1-a
+  Alternativa: compartir el SNAPSHOT con IAM (roles/compute.storageAdmin) y crear
+  el disco desde el snapshot compartido. Explica que sin ese permiso el proyecto
+  destino no ve el recurso (error "not found" o "permission denied").
+
+*********************************************************
+BLOQUE 6 — RAID 5 PERSISTENTE (apdos 16-17)
+*********************************************************
+
+6.1 CREAR LOS TRES DISCOS (consola)
+  vol-a-ga110, vol-b-ga110, vol-c-ga110 de 10 GB, estándar, us-central1-a,
+  adjuntos a mv-principal-ga110 (/dev/sdd, /dev/sde, /dev/sdf).
+
+6.2 CREAR EL ARRAY (primero SIN persistir, apdo 16)
+  sudo mdadm --create /dev/md5 --level=5 --raid-devices=3 /dev/sdd /dev/sde /dev/sdf
+  sudo mkfs.ext4 -F /dev/md5
+  sudo mkdir -p /mnt/raid5
+  sudo mount /dev/md5 /mnt/raid5
+  sudo cp /mnt/vol-cs1-ga110/copia-ga110-*.tar.gz /mnt/raid5/    # ficheros en la RAÍZ
+  sudo cp /mnt/vol-cs1-ga110/Topologia-ga110.jpg /mnt/raid5/
+  cat /proc/mdstat
+  df -h /mnt/raid5
+
+  PREGUNTAS DEL PDF:
+  - "3 discos de 10 GB, ¿cuánto espacio útil?" 20 GB: RAID 5 usa el equivalente a
+    un disco para paridad (N-1)*10.
+  - "¿Qué pasa si dejas de asociar uno de los VLs?" El array queda DEGRADED pero
+    sigue leyendo (con un disco de paridad perdido todavía se reconstruye). Si se
+    pierden DOS, se pierden todos los datos.
+  - "¿Tras reiniciar sigue funcionando?" En este apartado NO: el montaje no está en
+    fstab y mdadm puede no reensamblar el array -> hay que hacer el apartado 17.
+
+6.3 HACERLO PERSISTENTE (apdo 17)
+  echo 'UUID='$(sudo blkid -s UUID -o value /dev/md5)' /mnt/raid5 ext4 defaults,nofail 0 2' \
+    | sudo tee -a /etc/fstab
+  sudo mdadm --detail --scan | sudo tee -a /etc/mdadm/mdadm.conf
+  sudo update-initramfs -u
+  sudo reboot
+  Tras reiniciar:
+    findmnt /mnt/raid5 && cat /proc/mdstat && ls -l /mnt/raid5
+  Todo sigue montado y con las copias: eso es la persistencia que pide el apartado 17.
+
+*********************************************************
+LIMPIEZA OBLIGATORIA
+*********************************************************
+
+  gcloud compute instances delete mv-principal-ga110 --zone=us-central1-a --delete-disks=all --quiet
+  gcloud compute instances delete mv-secundaria-ga110 --zone=us-central1-a --delete-disks=all --quiet 2>/dev/null || true
+  for d in vol-cs1-ga110 vol-cs2-ga110 vol-a-ga110 vol-b-ga110 vol-c-ga110; do
+    gcloud compute disks delete "$d" --zone=us-central1-a --quiet 2>/dev/null || true
+  done
+  gcloud compute images delete imagen-cs2-ga110 --quiet 2>/dev/null || true
+  gcloud compute snapshots delete snap-cs2-ga110 --quiet 2>/dev/null || true
+  gcloud compute firewall-rules delete allow-ssh-ga110 --quiet 2>/dev/null || true
+  gcloud compute firewall-rules delete allow-shellinabox-ga110 --quiet 2>/dev/null || true
+  gcloud compute firewall-rules delete allow-vpn-ga110 --quiet
+  rm -f client_private.key client_public.key /tmp/server_public.key
+  # NO borrar red default ni reglas default-* ni el IAM del profesor.

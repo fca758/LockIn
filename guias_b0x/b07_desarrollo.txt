@@ -1,0 +1,547 @@
+================================================================================
+ B07 — MIKROTIK ROUTEROS — DESARROLLO COMPLETO (WebFig-first)
+ Version: CHR 7.24.8 (longTerm, publicada 2026-12-07)
+ Ejercicio: ~/ARSO/Estudio/Ejercicios/B07_Mikrotik.md
+ Guia base corregida: guias_b0x/b07_mikrotik.txt
+ Tiempo: 2,5 h | Coste objetivo: 0 € | Evaluador: ./Evaluador/evaluar.sh red
+================================================================================
+
+ Este fichero SUSTITUYE en la practica a b07_mikrotik.txt, que tiene 4 errores
+ y usa 7.22.1. El original se conserva como referencia historica.
+
+ CAMBIOS RESPECTO AL TXT BASE
+ ----------------------------
+ 1. CHR 7.24.8 en lugar de 7.22.1 (URLs y nombres de fichero actualizados).
+    Trae arreglos de seguridad: CVE-2026-99362, 99744 y 139281.
+ 2. ether2 = 192.168.2.2/24, NO 192.168.2.1 (GCP reserva .0/.1/.254/.255).
+    Servidor = 192.168.2.10.
+ 3. Se añade ruta estatica en GCP 0.0.0.0/0 -> mikrotik-ga110, prioridad 100,
+    con tag "usarouter" (sin tag se aplica al propio router y hace bucle).
+ 4. Se añade ingress en net2-ga110 desde 192.168.2.0/24 hacia tag "mikrotik".
+    El firewall implicito de GCP niega toda entrada.
+ 5. Firewall de RouterOS: los "accept" van ANTES del "drop" general, o matan
+    el masquerade y el dst-nat.
+ 6. DHCP de RouterOS configurado pero disabled=yes (no compite con el DHCP GCP).
+ 7. e2-small = maximo 2 NICs. No existe net3. La cola se demuestra contra
+    192.168.2.0/24; la regla net3 se documenta pero no es verificable aqui.
+ 8. abrir_puerto.sh necesita NETWORK=net-ga110 (o net2-ga110): por defecto usa
+    la red "default".
+ 9. La limpieza NO borra net-ga110 / net2-ga110 / subnet-a / subnet2 (B06).
+10. gcloud compute ssh NO sirve para CHR: se usa ssh admin@IP con contraseña.
+
+ ELECCION DE INTERFAZ DE GESTION (WebFig)
+ ----------------------------------------
+ Todo el RouterOS se configura por HTTP en el navegador (WebFig):
+     http://<IP_PUBLICA_DEL_ROUTER>   -> usuario admin, password inicial vacia.
+ El Terminal de WebFig esta en la esquina SUPERIOR DERECHA: sirve para los
+ puntos que son mas comodos por CLI (/export, verificaciones, ping).
+ La MV (SSH a admin@IP) queda como RESPALDO si WebFig no abre.
+
+ ORDEN OBLIGATORIO POR EL PUERTO 80
+ ----------------------------------
+ WebFig escucha en el puerto 80 del router. El dst-nat tambien usa el 80.
+    - Haz TODA la configuracion WebFig ANTES de crear el dst-nat.
+    - Crea el dst-nat al FINAL. Desde entonces http://IP_PUBLICA muestra el
+      Apache, NO WebFig.
+    - Para seguir entrando en WebFig despues:  http://10.0.0.2  desde dentro
+      de GCP, con tunel IAP:
+        gcloud compute ssh ga110@servidor-ga110 --zone=us-central1-a \
+          --ssh-key-file="$HOME/.ssh/ga110-ssh-key" -- -L 8080:10.0.0.2:80
+      y abrir http://127.0.0.1:8080 en el navegador.
+    - NUNCA muevas el servicio www a otro puerto: el evaluador comprueba
+      TCP 10.0.0.2:80 y tiene que seguir dando OPEN.
+
+================================================================================
+ FASE 0 — PREPARACION (sin crear recursos)
+================================================================================
+ TERMINAL LOCAL:
+   gcloud config configurations activate lab
+   gcloud config get-value account        # gauteri0304@gmail.com
+   gcloud config get-value project        # arso-lab-ga110-2
+
+   export PROJECT=arso-lab-ga110-2
+   export REGION=us-central1
+   export ZONE=us-central1-a
+   export TU_IP="$(curl -s ifconfig.me)"
+   echo "$TU_IP"                          # la usarás en source-ranges /32
+
+ COMPROBAR PUNTO DE PARTIDA (debe salir vacio):
+   gcloud compute instances list
+   gcloud compute images list --no-standard-images
+   gcloud storage buckets list
+
+ RELLENAR EL EVALUADOR (~/ARSO/Estudio/Evaluador/perfil.env):
+   TEST_FROM=servidor-ga110
+   TEST_TO=10.0.0.2
+   TEST_PORT=80
+
+================================================================================
+ FASE 1 — IMAGEN CHR 7.24.8  (CONFIRMACION C1)
+================================================================================
+ YA DESCARGADO: ~/ARSO/Mikrotik/chr-7.24.8.img (128 MB, MBR, 2 particiones).
+ Tambien esta el .zip original (44 MB) por si hay que repetir.
+
+ TERMINAL LOCAL (la consola web NO sabe hacer esto):
+   cd ~/ARSO/Mikrotik
+   truncate --size=1G chr-7.24.8.img
+   mv chr-7.24.8.img disk.raw
+   tar --format=oldgnu -Sczf chr-7.24.8-image.tar.gz disk.raw
+   ls -lh chr-7.24.8-image.tar.gz
+
+   Si necesitas volver a descargar:
+     curl -fL -o chr-7.24.8.img.zip \
+       https://download.mikrotik.com/routeros/7.24.8/chr-7.24.8.img.zip
+     unzip -o chr-7.24.8.img.zip
+
+   NO descargar "RAW disk (arm64)": la VM e2-small es x86-64.
+   NO descargar VMDK/OVA/VDI/VHD/VHDX: son de otros hipervisores.
+   NO descargar routeros-7.24.8.npk: es un paquete de actualizacion, no disco.
+
+ CONSOLA WEB GCP:
+   ☰ > Cloud Storage > Buckets > Crear bucket:
+     Nombre: arso-lab-ga110-2-chr    (si esta ocupado, añade sufijo)
+     Ubicacion: us-central1 | Clase: Standard
+   Abrir el bucket > Subir archivos > chr-7.24.8-image.tar.gz
+
+   ☰ > Compute Engine > Imagenes > Crear imagen:
+     Nombre: imagen-mikrotik-ga110
+     Descripcion: MikroTik RouterOS CHR 7.24.8 (B07)
+     Origen: Archivo de Cloud Storage
+     Archivo: gs://arso-lab-ga110-2-chr/chr-7.24.8-image.tar.gz
+     Familia: mikrotik-chr  |  Region: Global
+   Esperar a STATUS = READY.
+
+ TERMINAL EQUIVALENTE:
+   gcloud storage buckets create gs://arso-lab-ga110-2-chr --location=us-central1
+   gcloud storage cp chr-7.24.8-image.tar.gz gs://arso-lab-ga110-2-chr/
+   gcloud compute images create imagen-mikrotik-ga110 \
+     --source-uri=gs://arso-lab-ga110-2-chr/chr-7.24.8-image.tar.gz \
+     --family=mikrotik-chr --description="CHR 7.24.8 B07" --quiet
+
+ VERIFICACION:
+   gcloud compute images describe imagen-mikrotik-ga110 \
+     --format='table(name,status,family,diskSizeGb)'
+
+================================================================================
+ FASE 2 — FIREWALL + VM CON 2 NICs  (CONFIRMACION C2)
+================================================================================
+ 2.1 REGLAS DE FIREWALL (crearlas ANTES de la VM; se crean por tag aunque la
+     VM no exista todavia, y evitan quedarse fuera en el primer arranque).
+
+ CONSOLA WEB: ☰ > Red de VPC > Reglas de firewall > Crear regla.
+   Todas: Direccion=Entrada, Accion=Permitir, Destinos=Etiquetas de red
+   especificadas.
+
+   ----------------------------------------------------------------------
+   Nombre                            Red          Origen            Puerto  Tag
+   ----------------------------------------------------------------------
+   allow-ssh-mikrotik-ga110          net-ga110    $TU_IP/32         tcp:22  mikrotik
+   allow-web-router-ga110            net-ga110    0.0.0.0/0         tcp:80  mikrotik
+   allow-ssh-net2-ga110              net2-ga110   $TU_IP/32         tcp:22  servidor
+   allow-iap-net2-ga110              net2-ga110   35.235.240.0/20   tcp:22  iap
+   allow-mikrotik-from-net2-ga110    net2-ga110   192.168.2.0/24    Todos   mikrotik
+   ----------------------------------------------------------------------
+
+ ARGUMENTO:
+   - La ultima es imprescindible: GCP no entrega al router los paquetes del
+     servidor si no hay ingress explicito (regla implicita = deny).
+   - allow-iap-net2-ga110 hace falta porque la regla allow-iap-ga110 que ya
+     existe en el proyecto solo aplica a net-ga110.
+
+ TERMINAL EQUIVALENTE (NETWORK explicito, ojo con el valor por defecto):
+   cd ~/ARSO/LockIn
+   NETWORK=net-ga110  ./abrir_puerto.sh allow-ssh-mikrotik-ga110 tcp:22 mikrotik "$TU_IP/32"
+   NETWORK=net-ga110  ./abrir_puerto.sh allow-web-router-ga110 tcp:80 mikrotik 0.0.0.0/0
+   NETWORK=net2-ga110 ./abrir_puerto.sh allow-ssh-net2-ga110 tcp:22 servidor "$TU_IP/32"
+   NETWORK=net2-ga110 ./abrir_puerto.sh allow-iap-net2-ga110 tcp:22 iap 35.235.240.0/20
+   NETWORK=net2-ga110 ./abrir_puerto.sh allow-mikrotik-from-net2-ga110 all mikrotik 192.168.2.0/24
+
+ 2.2 CREAR LA VM
+
+ CONSOLA WEB: ☰ > Compute Engine > Instancias > Crear instancia:
+   Machine configuration:
+     Nombre: mikrotik-ga110 | Region: us-central1 | Zona: us-central1-a
+     Familia E2 | Tipo: e2-small   (maximo 2 vNICs)
+   OS y almacenamiento:
+     Disco de arranque > Cambiar > Imágenes personalizadas >
+     imagen-mikrotik-ga110 | Tamano 10 GB | Seleccionar
+   Redes:
+     Etiquetas de red: mikrotik
+     Marcar "Permitir reenvío de IP" (IP forwarding) — NO se puede cambiar
+     despues; si se olvida hay que borrar y recrear la VM.
+     NO marcar "Permitir tráfico HTTP/HTTPS" del formulario.
+   Interfaces de red:
+     nic0: Red net-ga110 | Subred subnet-a (10.0.0.0/24)
+           IP interna principal: Especificar -> 10.0.0.2
+           IP externa: Ephemeral | Listo
+     Añadir interfaz de red (nic1): Red net2-ga110 | Subred subnet2
+           IP interna principal: Especificar -> 192.168.2.2
+           IP externa: NINGUNA | Listo
+   Crear.
+
+ TERMINAL EQUIVALENTE:
+   gcloud compute instances create mikrotik-ga110 \
+     --zone="$ZONE" --machine-type=e2-small \
+     --image=imagen-mikrotik-ga110 --image-project="$PROJECT" \
+     --boot-disk-size=10GB --boot-disk-type=pd-standard \
+     --network-interface="network=net-ga110,subnetwork=subnet-a,address=10.0.0.2,accessConfigs=name=External NAT,type=ONE_TO_ONE_NAT" \
+     --network-interface="network=net2-ga110,subnetwork=subnet2,address=192.168.2.2" \
+     --tags=mikrotik --can-ip-forward --quiet
+
+ VERIFICACION:
+   gcloud compute instances describe mikrotik-ga110 --zone="$ZONE" \
+     --format='table(name,canIpForward,tags.items.list(),networkInterfaces[].name)'
+   gcloud compute instances describe mikrotik-ga110 --zone="$ZONE" \
+     --format='get(networkInterfaces[].networkIP)'      # 10.0.0.2 y 192.168.2.2
+   export IP_MIK="$(gcloud compute instances describe mikrotik-ga110 --zone="$ZONE" \
+     --format='get(networkInterfaces[0].accessConfigs[0].natIP)')"
+   echo "$IP_MIK"
+
+================================================================================
+ FASE 3 — PRIMER LOGIN EN WebFig  (CONFIRMACION C3)
+================================================================================
+ 1) Navegador:  http://<IP_MIK>
+    Usuario: admin | Password: VACIA (pulsar Intro).
+    Si RouterOS pide cambiar la contraseña en el primer login, hacerlo aqui
+    (System > Password) o pulsar Ctrl-C en el terminal para skip y hacerlo
+    justo despues.
+
+ 2) WebFig > System > Password:
+    Nueva contraseña: una fuerte (guardarla; la necesitará scp/tunel).
+    (Equivale a: /user set admin password="ClaveFuerte2026!")
+
+ 3) WebFig > IP > Services:
+    Fila "www": Enabled = si, Port = 80, Available From = VACIO (o 0.0.0.0/0).
+      Equivale a /ip service set www address=0.0.0.0/0
+    Fila "ssh": Enabled = si, Port = 22.
+    Fila "www-ssl": Disabled = si (no hay certificado; no hace falta).
+    IMPORTANTE: dejar www en el puerto 80.
+
+ 4) WebFig > System > Identity: nombre mikrotik-ga110.
+
+ 5) WebFig > (esquina superior derecha) Terminal > /system license print
+    Debe decir "level: free".
+
+ SI WebFig NO ABRE (fallback a la MV):
+   ssh admin@"$IP_MIK"            # password vacia la primera vez
+   /user set admin password="ClaveFuerte2026!"
+   /ip service set www address=0.0.0.0/0
+   /ip service print
+   Volver a intentar http://<IP_MIK> en el navegador.
+
+ MAPEO DE NICs (gotcha):
+   En WebFig > Interfaces > Ethernet, mirar las MACs y cruzarlas con:
+     gcloud compute instances describe mikrotik-ga110 --zone="$ZONE" \
+       --format='table(networkInterfaces[].name,networkInterfaces[].networkIP,networkInterfaces[].mac)'
+   Si ether1/ether2 estan invertidos, renombrar desde el Terminal de WebFig:
+     /interface ethernet set ether1 name=tmp1
+     /interface ethernet set ether2 name=ether1
+     /interface ethernet set tmp1 name=ether2
+   (El DHCP client queda enlazado al objeto renombrado; revisarlo en IP > DHCP Client.)
+
+ RESCATE: si se pierde el acceso, activar consola serie:
+   gcloud compute instances add-metadata mikrotik-ga110 --zone="$ZONE" \
+     --metadata serial-port-enable=TRUE
+   gcloud compute connect-to-serial-port mikrotik-ga110 --zone="$ZONE" --port=1
+   (En algunos CHR no muestra prompt; entonces recrear VM desde la imagen y
+   restaurar el .rsc de la Fase 8.)
+
+================================================================================
+ FASE 4 — IPs Y RUTA en WebFig  (CONFIRMACION C3, continuacion)
+================================================================================
+ WebFig > IP > Addresses > + :
+   Address: 192.168.2.2/24 | Interface: ether2
+   Comment: "LAN net2 (gateway real GCP es .1)"
+   (CLI: /ip address add address=192.168.2.2/24 interface=ether2)
+
+ WebFig > IP > Routes > +  (hacerlo ANTES de quitar la ruta del DHCP):
+   Dst. Address: 0.0.0.0/0 | Gateway: 10.0.0.1 | Distance: 1
+   Comment: salida por ether1
+   (CLI: /ip route add dst-address=0.0.0.0/0 gateway=10.0.0.1 distance=1)
+
+ WebFig > IP > DHCP Client > editar la entrada de ether1:
+   DESMARCAR "Add Default Route".
+   (CLI: /ip dhcp-client set [find interface=ether1] add-default-route=no)
+   Razon: queremos la ruta estatica explicita que pide el enunciado.
+
+ WebFig > IP > DNS > tab Static:
+   Servers: 8.8.8.8,8.8.4.4
+   (CLI: /ip dns set servers=8.8.8.8,8.8.4.4)
+
+ VERIFICACION (Terminal de WebFig):
+   /ip address print
+   /ip route print
+   /ping 8.8.8.8 count=3
+   /ping google.com count=3
+
+ NOTA: 10.0.0.1 es el gateway virtual de GCP: NO responde ping, pero es el
+ next-hop correcto. No lo uses como prueba; prueba 8.8.8.8.
+
+================================================================================
+ FASE 5 — SERVIDOR APACHE + RUTA GCP + MASQUERADE  (CONFIRMACION C4)
+================================================================================
+ 5.1 CREAR servidor-ga110 CON IP EXTERNA TEMPORAL
+
+ CONSOLA WEB: ☰ > Compute Engine > Instancias > Crear:
+   Nombre servidor-ga110 | e2-micro | Debian 12 | 10 GB
+   Redes > Etiquetas de red: servidor,iap,usarouter
+   Interfaz: Red net2-ga110 | Subred subnet2
+     IP interna: Especificar -> 192.168.2.10
+     IP externa: Ephemeral (TEMPORAL: solo para instalar Apache)
+   Crear.
+
+ TERMINAL EQUIVALENTE:
+   gcloud compute instances create servidor-ga110 \
+     --zone="$ZONE" --machine-type=e2-micro \
+     --image-family=debian-12 --image-project=debian-cloud \
+     --boot-disk-size=10GB --boot-disk-type=pd-standard \
+     --network-interface="network=net2-ga110,subnetwork=subnet2,address=192.168.2.10,accessConfigs=name=External NAT,type=ONE_TO_ONE_NAT" \
+     --tags=servidor,iap,usarouter --quiet
+
+ 5.2 INSTALAR APACHE (boton SSH de la consola, o terminal local):
+   gcloud compute ssh ga110@servidor-ga110 --zone="$ZONE" \
+     --ssh-key-file="$HOME/.ssh/ga110-ssh-key" \
+     --command 'sudo apt update && sudo apt install -y apache2 && \
+       echo "<h1>servidor-ga110 via Mikrotik</h1>" | sudo tee /var/www/html/index.html'
+
+ 5.3 QUITAR LA IP EXTERNA
+   CONSOLA: Instancias > servidor-ga110 > Editar > Interfaz de red >
+            Dirección IPv4 externa: Ninguna > Listo > Guardar.
+   TERMINAL:
+     gcloud compute instances delete-access-config servidor-ga110 \
+       --access-config-name="External NAT" --zone="$ZONE" --quiet
+
+ 5.4 RUTA EN GCP (CONSOLA): ☰ > Red de VPC > Rutas > Crear ruta:
+   Nombre: usarouter-ga110 | Red: net2-ga110
+   Rango de destino IP: 0.0.0.0/0 | Prioridad: 100
+   Siguiente salto: Especificar una instancia en este proyecto ->
+                    mikrotik-ga110 (us-central1-a)
+   Etiquetas de instancia: usarouter
+   Crear.
+
+   TERMINAL:
+     gcloud compute routes create usarouter-ga110 \
+       --network=net2-ga110 --destination-range=0.0.0.0/0 \
+       --next-hop-instance=mikrotik-ga110 --next-hop-instance-zone="$ZONE" \
+       --priority=100 --tags=usarouter \
+       --description="Salida de net2 through Mikrotik CHR" --quiet
+
+   ARGUMENTO del tag: sin --tags la ruta se aplica a TODAS las VMs de la VPC,
+   incluido el propio router -> bucle. Con el tag solo la usa servidor-ga110.
+
+ 5.5 RUTA DENTRO DEL SERVIDOR (para que sobreviva al arranque):
+   gcloud compute ssh ga110@servidor-ga110 --zone="$ZONE" \
+     --ssh-key-file="$HOME/.ssh/ga110-ssh-key" \
+     --command 'ip link | grep ens; sudo tee /etc/systemd/network/10-net2.network >/dev/null <<EOF
+[Match]
+Name=ens4
+
+[Network]
+DHCP=yes
+
+[Route]
+Gateway=192.168.2.2
+EOF
+sudo systemctl restart systemd-networkd; ip route show'
+
+ 5.6 MASQUERADE en WebFig > IP > Firewall > pestaña NAT > + :
+   Chain: srcnat | Out. Interface: ether1 | Action: masquerade
+   Comment: "net2 sale a Internet con la IP publica del router"
+   (CLI: /ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade)
+
+ VERIFICACION:
+   gcloud compute ssh ga110@servidor-ga110 --zone="$ZONE" \
+     --ssh-key-file="$HOME/.ssh/ga110-ssh-key" \
+     --command 'curl -s ifconfig.me; echo; ping -c 2 8.8.8.8'
+   Debe devolver la IP PUBLICA del router ($IP_MIK).
+   Si falla, revisar en orden: tag usarouter en la VM -> ruta GCP ->
+   canIpForward -> ingress allow-mikrotik-from-net2-ga110 -> masquerade.
+
+================================================================================
+ FASE 6 — FIREWALL FILTER en WebFig (ORDEN CRITICO)
+================================================================================
+ WebFig > IP > Firewall > pestaña Filter Rules > + . Crear EN ESTE ORDEN.
+ Si hace falta reordenar, usar las flechas de la lista (move up/down).
+
+  #  Chain    Condiciones                                      Action   Comment
+  -  -------  -----------------------------------------------  -------  --------------------
+  1  forward  Connection State: established,related            accept   respuestas
+  2  forward  Src. Address: 192.168.2.0/24 | Out.If: ether1     accept   LAN sale (masquerade)
+  3  forward  Dst. Address: 192.168.2.10 | Protocol: tcp
+             | Dst. Port: 80                                   accept   port-forward Apache
+  4  forward  Src. Address: 192.168.2.0/24
+             | Dst. Address: 10.0.3.0/24                       drop     bloquear net2->net3
+  5  forward  Src. Address: 10.0.3.0/24 | Protocol: tcp
+             | Dst. Port: 80,443                               accept   HTTP/HTTPS desde net3
+  6  forward  (sin condiciones)                                drop     denegar el resto
+
+ CLI EQUIVALENTE (si prefieres pegarlo en el Terminal de WebFig):
+   /ip firewall filter add chain=forward connection-state=established,related action=accept
+   /ip firewall filter add chain=forward src-address=192.168.2.0/24 out-interface=ether1 action=accept
+   /ip firewall filter add chain=forward dst-address=192.168.2.10 protocol=tcp dst-port=80 action=accept
+   /ip firewall filter add chain=forward src-address=192.168.2.0/24 dst-address=10.0.3.0/24 action=drop
+   /ip firewall filter add chain=forward src-address=10.0.3.0/24 dst-port=80,443 protocol=tcp action=accept
+   /ip firewall filter add chain=forward action=drop
+
+ ARGUMENTO:
+   Las reglas 2 y 3 son las que la guia base olvidaba: sin ellas el drop
+   final corta el trafico que acabamos de montar.
+   NO anadir un "input drop": la politica por defecto de input es accept y
+   un input drop mal puesto te deja fuera del router. La seguridad de gestion
+   ya la da GCP (SSH solo desde $TU_IP/32).
+   Mikrotik filtra ENTRE redes internas; el firewall de GCP filtra en el
+   borde de la VPC. No se sustituyen: se complementan.
+
+================================================================================
+ FASE 7 — DHCP, QoS y MTU en WebFig
+================================================================================
+ 7.1 DHCP CONFIGURADO PERO APAGADO
+   WebFig > IP > Pools > + :
+     Name: pool-net2 | Ranges: 192.168.2.10-192.168.2.100
+   WebFig > IP > DHCP Server > tab Network > + :
+     Address: 192.168.2.0/24 | Gateway: 192.168.2.2 | DNS Server: 8.8.8.8
+   WebFig > IP > DHCP Server > tab DHCP Server > + :
+     Name: dhcp-net2 | Interface: ether2 | Address Pool: pool-net2
+     DESMARCAR "Enabled" (disabled=yes)
+   CLI:
+     /ip pool add name=pool-net2 ranges=192.168.2.10-192.168.2.100
+     /ip dhcp-server network add address=192.168.2.0/24 gateway=192.168.2.2 dns-server=8.8.8.8
+     /ip dhcp-server add name=dhcp-net2 interface=ether2 address-pool=pool-net2 disabled=yes
+
+   ¿Por que apagado? En GCP quien asigna 192.168.2.10 es su propio DHCP
+   (gateway .1). Un segundo DHCP en ether2 podria cambiarle la IP al servidor
+   y romper el dst-nat. La configuracion existe y es verificable, pero no compite.
+   El gateway del pool apunta a .2 (nuestro router), no a .1.
+
+ 7.2 QoS — COLA DE 500 kb/s
+   WebFig > IP > Firewall > pestaña Layer7 Protocols > + :
+     Name: youtube | Regexp: youtube.com
+   WebFig > Queues > Simple Queues > + :
+     General: Name: limita-youtube | Src. Address: 192.168.2.0/24
+              Max Limit: 500k/500k
+     Advanced: Layer7 Protocol: youtube
+   CLI:
+     /ip firewall layer7-protocol add name=youtube regexp="youtube.com"
+     /queue simple add name=limita-youtube src-address=192.168.2.0/24 \
+       layer7-protocol=youtube max-limit=500k/500k
+
+   Dos honestidades: (a) en el enunciado era 10.0.3.0/24 (net3), que no
+   existe aqui y e2-small no admite tercera NIC; usamos 192.168.2.0/24, que
+   si pasa por el router. (b) layer7 con "youtube.com" no es fiable con HTTPS
+   (SNI cifrado); es demostracion conceptual. La licencia free ya limita a
+   1 Mbps por interfaz, asi que el efecto puede quedar enmascarado.
+
+ 7.3 MTU 1460
+   WebFig > Interfaces > editar ether1 -> MTU: 1460 ; repetir para ether2.
+   CLI: /interface set ether1 mtu=1460 ; /interface set ether2 mtu=1460
+   Prueba desde el Terminal de WebFig:
+     /ping 8.8.8.8 size=1472 do-not-fragment    # FALLA (esperado)
+     /ping 8.8.8.8 size=1432 do-not-fragment    # OK
+   Desde el servidor:
+     ping -M do -s 1472 -c 2 8.8.8.8   (falla)
+     ping -M do -s 1432 -c 2 8.8.8.8   (OK)
+
+================================================================================
+ FASE 8 —dst-nat AL FINAL + PERSISTENCIA  (CONFIRMACION C5)
+================================================================================
+ 8.1 dst-nat (HAZLO AL FINAL: despues de esto WebFig publico desaparece)
+   WebFig > IP > Firewall > NAT > + :
+     Chain: dstnat | In. Interface: ether1 | Protocol: tcp | Dst. Port: 80
+     Action: dst-nat | To Addresses: 192.168.2.10 | To Ports: 80
+   CLI:
+     /ip firewall nat add chain=dstnat in-interface=ether1 protocol=tcp \
+       dst-port=80 action=dst-nat to-addresses=192.168.2.10 to-ports=80
+
+   PRUEBA:
+     curl -i "http://$IP_MIK"      # 200 + <h1>servidor-ga110 via Mikrotik</h1>
+
+   TEST DEL EVALUADOR (WebFig sigue vivo en 10.0.0.2:80 porque el dst-nat
+   lleva in-interface=ether1 y el paquete interno entra por ether2):
+     gcloud --project="$PROJECT" --quiet compute ssh servidor-ga110 --zone="$ZONE" \
+       --command="timeout 5 bash -c '</dev/tcp/10.0.0.2/80' && echo OPEN || echo CLOSED"
+     # OPEN
+
+ 8.2 PERSISTENCIA (Terminal de WebFig, esquina superior derecha):
+     /export file=config-ga110
+   WebFig > Files > boton "Backup":
+     Name: backup-ga110 | Password: (la del router, o una propia) | Backup
+   WebFig > Files > descargar ambos con el boton Download:
+     config-ga110.rsc  y  backup-ga110.backup
+   Alternativa CLI desde tu maquina:
+     scp admin@"$IP_MIK":config-ga110.rsc  ~/ARSO/LockIn/config-ga110.rsc
+     scp admin@"$IP_MIK":backup-ga110.backup ~/ARSO/LockIn/
+
+   En RouterOS 7 el export omite secretos por defecto; para un export completo:
+     /export show-sensitive file=config-ga110-full   (NO versionar este fichero)
+
+ 8.3 REBOOT Y COMPROBACION
+   WebFig > System > Reboot, o:
+     gcloud compute instances reset mikrotik-ga110 --zone="$ZONE" --quiet
+   Tras arrancar, comprobar en WebFig (o por el tunel IAP a 10.0.0.2):
+     IP > Addresses, IP > Routes, IP > Firewall > NAT, Filter Rules, Queues.
+   Y desde fuera:
+     curl -s "http://$IP_MIK" | head -1
+     gcloud compute ssh ga110@servidor-ga110 --zone="$ZONE" \
+       --ssh-key-file="$HOME/.ssh/ga110-ssh-key" --command 'curl -s ifconfig.me'
+
+================================================================================
+ FASE 9 — VERIFICACION FINAL
+================================================================================
+   cd ~/ARSO/Estudio && ./Evaluador/evaluar.sh red
+
+ ESPERADO:
+   - redes/subredes, rutas (incluida usarouter-ga110), firewall (5 reglas B07)
+   - PASS en "TCP 10.0.0.2:80 abierto desde servidor-ga110"
+   - curl http://IP_PUBLICA da la pagina del Apache
+   - ifconfig.me desde servidor da la IP del router
+
+ SI FALLA EL CHECK DE TCP:
+   gcloud compute instances describe servidor-ga110 --zone="$ZONE" \
+     --format='value(tags.items.list())'      # usarouter,iap,servidor
+   gcloud compute routes describe usarouter-ga110 \
+     --format='table(name,destRange,nextHopInstance,priority,tags.list())'
+   En WebFig: IP > Services (www habilitado en 80) y Filter Rules (sin input drop).
+
+================================================================================
+ FASE 10 — LIMPIEZA Y COSTE 0 €  (CONFIRMACION C6: NO BORRAR SIN OK)
+================================================================================
+   cd ~/ARSO/LockIn
+   ./borrar_maquina.sh servidor-ga110 "$ZONE" -y
+   ./borrar_maquina.sh mikrotik-ga110 "$ZONE" -y
+   gcloud compute routes delete usarouter-ga110 --quiet
+   for r in allow-ssh-mikrotik-ga110 allow-web-router-ga110 \
+            allow-ssh-net2-ga110 allow-iap-net2-ga110 allow-mikrotik-from-net2-ga110; do
+     ./cerrar_puerto.sh "$r" -y 2>/dev/null || true
+   done
+   gcloud compute images delete imagen-mikrotik-ga110 --quiet
+   gcloud storage rm -r gs://arso-lab-ga110-2-chr --quiet
+
+   NO borrar: net-ga110, net2-ga110, subnet-a, subnet2 (pertenecen a B06).
+   Comprobar huérfanos:
+     gcloud compute disks list --format='table(name,zone.basename(),users.basename())'
+     gcloud compute snapshots list --format='value(name)'
+     gcloud compute addresses list --format='table(name,status)'
+   Cerrar:
+     ~/ARSO/Estudio/scripts/inventario.sh --project "$PROJECT"
+
+================================================================================
+ GOTCHAS RECAPITULADOS
+================================================================================
+ - CHR 7.24.8: bajar "RAW disk" x86, NO arm64, NO .npk, NO VMDK/OVA/VDI.
+ - disk.raw de 1 GB exacto y tar --format=oldgnu, o GCP rechaza la imagen.
+ - La 2ª NIC solo se añade al crear; e2-small = maximo 2 vNICs.
+ - IP externa SOLO en ether1; nunca en ether2.
+ - GCP reserva .0/.1/.254/.255: router .2, servidor .10.
+ - --can-ip-forward / "Permitir reenvío de IP" no se cambia despues.
+ - WebFig necesita password de admin y puerto 80 libre: haz el dst-nat AL FINAL.
+ - No mover www a otro puerto: el evaluador mira 10.0.0.2:80.
+ - Firewall de GCP: ingress desde 192.168.2.0/24 al tag mikrotik, o no llega nada.
+ - Ruta GCP con tag usarouter, o se aplica al router y hace bucle.
+ - En RouterOS los accept van ANTES del drop general.
+ - DHCP de RouterOS disabled=yes (GCP ya da DHCP en net2).
+ - MTU 1460: 1472 falla, 1432 funciona.
+ - WebFig Terminal esta arriba a la derecha; SSH es solo el plan B.
+ - Export/backup descargados antes del reboot; /import file=config-ga110.rsc
+   para restaurar.
+ - Limpieza: no tocar las redes de B06.
+================================================================================

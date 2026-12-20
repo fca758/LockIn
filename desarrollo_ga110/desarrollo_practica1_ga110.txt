@@ -1,0 +1,324 @@
+PRÁCTICA 1 ARSO — DESARROLLO PASO A PASO (DETALLADO, CONSOLA WEB + SSH)
+=======================================================================
+Alumno/sufijo: ga110
+Proyecto GCP: arso-lab-ga110-2 (o el proyecto que tengas con facturación)
+Zona: us-central1-a | Región: us-central1
+Cuenta: la del proyecto; compartir con jsanjuan@ual.es como Propietario
+Fecha guía: 2026-12-20
+Fuente: ARSO/Practica_1 (1).pdf
+
+OBJETIVO
+--------
+Crear y gestionar MVs en una red privada con acceso a Internet, usando los dos
+métodos de conexión remota que pide el enunciado (RDP para Windows, SSH con claves
+para Linux y contraseña + shellinabox para el segundo Linux). Además: crear una
+imagen privada y configurar apagado automático para no gastar crédito.
+
+REGLA DE ORO
+------------
+- Consola web de GCP para todo lo que es recurso (red, firewall, MVs, IP, imagen).
+- Terminal local / Cloud Shell SOLO para generar claves y para SSH/RDP dentro de las MVs.
+- Sustituir "login" por "ga110" en TODOS los nombres.
+- Recursos mínimos: e2-micro/e2-medium, discos pequeños, misma zona us-central1-a.
+- Apagar las MVs cuando no se estén usando; borrar TODO al terminar (el enunciado lo exige).
+- IP pública reservada: la pide el enunciado, pero acuérdate de liberarla en la limpieza.
+
+NOMBRES (login = ga110)
+-----------------------
+  red/subred:     net-ga110 / subnet-ga110 (10.0.0.0/24)
+  "router":       ga110-router  (en GCP es la ruta 0.0.0.0/0 del VPC, no un appliance)
+  firewall RDP:   acceso-escritorio-remoto-ga110  (tcp:3389, tag windows-server)
+  firewall SSH:   acceso-ssh-ga110                (tcp:22, tag linux-ssh)
+  firewall web:   allow-shellinabox-ga110         (tcp:80, tag shellinabox-ga110)
+  MV Windows:     mv-wp1-ga110
+  MV Linux 1:     mv-p1-ga110
+  MV Linux 2:     mv-p2-ga110
+  claves:         usuario-ubuntu-ga110.pem, gerente-ga110.pem
+  usuario extra:  gerente
+  imagen:         mi-imagen-ga110
+
+POR QUÉ ESTA PRÁCTICA "FUNCIONA" (idea clave para argumentar)
+-------------------------------------------------------------
+En GCP no hay un objeto "router" ni "grupo de seguridad" con esos nombres. Los
+equivalentes son:
+  - router -> la ruta automática 0.0.0.0/0 -> default internet gateway del VPC
+              (compruébala en Red de VPC > Rutas; es la que da salida a Internet).
+  - grupo de seguridad -> reglas de firewall de VPC con ETIQUETAS DE DESTINO.
+  - tráfico saliente IPv4/IPv6 -> GCP lo permite por defecto (regla implícita de
+              salida); no hay que crearla, basta con no poner una regla de denegación.
+Eso explica al profesor por qué en la consola no aparece "login-router" como tal.
+
+*********************************************************
+BLOQUE 0 — PREPARACIÓN (0 €)
+*********************************************************
+
+0.1 PROYECTO Y PROFESOR
+  Consola -> ☰ -> IAM y administración -> Proyectos -> seleccionar/Crear proyecto.
+  IAM -> Conceder acceso:
+    Principal: jsanjuan@ual.es
+    Rol: Propietario (Owner) -> "los mismos privilegios que el propietario" (lo piden
+    TODAS las introducciones de las prácticas).
+  Facturación -> comprobar que el proyecto tiene cuenta de facturación vinculada;
+  si da "This API method requires billing to be enabled", no se podrá crear ninguna MV.
+
+0.2 PRESUPUESTO (opcional pero recomendable)
+  Facturación -> Presupuestos y alertas -> "presupuesto-arso-p1", 1 €, avisos 50/90/100 %.
+  Un presupuesto AVISA, no corta el gasto: para garantizar 0 € hay que apagar/borrar recursos.
+
+0.3 LIMPIEZA PREVIA
+  Revisar instancias, discos sueltos, IPs reservadas e imágenes antiguas. Los discos
+  facturan aunque la MV esté apagada. NO borrar la red "default" ni sus reglas default-*.
+
+*********************************************************
+BLOQUE 1 — RED, SUBRED Y "ROUTER" (apdo 1)
+*********************************************************
+
+1.1 CREAR LA RED PRIVADA (consola)
+  Red de VPC -> Redes VPC -> Crear red VPC:
+    Nombre: net-ga110
+    Modo: Personalizado (custom)
+    Subred: subnet-ga110, Región us-central1, Rango IPv4 10.0.0.0/24
+    MTU: 1460 (recomendado en GCP; evita fragmentación)
+  -> Crear.
+
+  Equivalente por CLI (solo si lo necesitas; la consola es la entrega):
+    gcloud compute networks create net-ga110 --subnet-mode=custom --mtu=1460
+    gcloud compute networks subnets create subnet-ga110 \
+      --network=net-ga110 --region=us-central1 --range=10.0.0.0/24
+
+1.2 POR QUÉ modo personalizado y dónde está el router
+  Modo personalizado: en modo automático GCP crea subredes en TODAS las regiones y no
+  puedes controlar el rango 10.0.0.0/24 que pide el enunciado.
+  En Red de VPC > Rutas, busca la ruta 0.0.0.0/0 con next hop "Internet gateway".
+  Esa es la función del "ga110-router": si la borras, las MVs de la red no salen a
+  Internet aunque tengan IP pública.
+
+*********************************************************
+BLOQUE 2 — MV WINDOWS Y RDP (apdos 2-3)
+*********************************************************
+
+2.1 REGLA SOLO RDP (consola)
+  Red de VPC -> Firewall -> Crear regla:
+    Nombre: acceso-escritorio-remoto-ga110
+    Red: net-ga110 | Dirección: Entrada | Acción: Permitir
+    Etiquetas de destino: windows-server
+    Origen: 0.0.0.0/0
+    Protocolos: TCP 3389
+  -> Crear.
+
+  Equivalente:
+    gcloud compute firewall-rules create acceso-escritorio-remoto-ga110 \
+      --network=net-ga110 --direction=INGRESS --action=ALLOW \
+      --rules=tcp:3389 --source-ranges=0.0.0.0/0 --target-tags=windows-server
+
+  RIESGO A COMENTAR EN EL VÍDEO: 3389 abierto a todo Internet expone el escritorio a
+  fuerza bruta. En producción se limitaría a TU_IP/32 o se pondría detrás de VPN/Bastion.
+  Aquí se deja abierto para poder conectarse; dilo explícitamente en la defensa.
+
+2.2 RESERVAR IP PÚBLICA (consola)
+  Red de VPC -> Direcciones IP -> Reservar dirección:
+    Nombre: ip-mv-wp1-ga110 | Tipo: Estática | Región: us-central1
+  Se usará al crear la MV. Es un recurso que factura si queda SIN adjuntar: liberarla
+  en la limpieza (apdo de limpieza al final).
+
+2.3 CREAR LA MV WINDOWS (consola)
+  Compute Engine -> Instancias -> Crear instancia:
+    Nombre: mv-wp1-ga110
+    Región/Zona: us-central1 / us-central1-a
+    Tipo: e2-medium (Windows no cabe bien en e2-micro)
+    Imagen: Windows Server 2022 Datacenter
+    Disco: 50 GB, estándar
+    Red: net-ga110 / subnet-ga110
+    IP externa: la estática ip-mv-wp1-ga110
+    Etiquetas de red: windows-server
+  -> Crear.
+
+2.4 PONER CONTRASEÑA Y CONECTAR POR RDP
+  En las imágenes de Windows de GCP la contraseña del administrador hay que fijarla:
+  Compute Engine -> mv-wp1-ga110 -> Editar -> "Establecer contraseña" (o cámbiala en
+  "Seguridad > Contraseña de Windows"); usuario: Administrator.
+  Desde tu equipo: Escritorio Remoto -> equipoTU_IP_RESERVADA -> Administrator.
+  Si el cliente RDP se queja de NLA, sigue la nota 6 del PDF: consola serial de la
+  MV y desactivar "Allow connections only from computers running Remote Desktop
+  with Network Level Authentication (recommended)".
+
+2.5 DEMOSTRACIÓN: DESHABILITAR RDP Y MOSTRAR EL FALLO
+  Desactiva temporalmente la regla acceso-escritorio-remoto-ga110:
+    gcloud compute firewall-rules update acceso-escritorio-remoto-ga110 --disabled
+  Intenta RDP otra vez: falla por timeout, porque el firewall descarta el tcp:3389.
+  El equipo sigue encendido; el fallo es de RED, no de credenciales.
+  Recuperación sin RDP: consola serial de GCP o volver a habilitar la regla:
+    gcloud compute firewall-rules update acceso-escritorio-remoto-ga110 --no-disabled
+  Explica que, aunque se pierda RDP, la consola serial de la plataforma permite
+  entrar al sistema y arreglar el firewall o crear otro usuario.
+
+*********************************************************
+BLOQUE 3 — CLAVES Y MV LINUX CON SSH (apdos 4-6)
+*********************************************************
+
+3.1 REGLA SOLO SSH (consola)
+    Nombre: acceso-ssh-ga110 | Red: net-ga110 | Entrada | Permitir
+    Destino: etiqueta linux-ssh | Origen: 0.0.0.0/0 | TCP 22
+
+3.2 GENERAR EL PAR DE CLAVES usuario-ubuntu-ga110.pem
+  En tu terminal local (o Cloud Shell):
+    ssh-keygen -t rsa -b 4096 -f usuario-ubuntu-ga110.pem -N "" -C usuario-ubuntu-ga110
+    chmod 600 usuario-ubuntu-ga110.pem
+    cat usuario-ubuntu-ga110.pem.pub
+  GCP no entrega un .pem; lo generamos nosotros. La privada NO sale de tu equipo.
+
+3.3 CREAR mv-p1-ga110
+  Compute Engine -> Crear instancia:
+    Nombre: mv-p1-ga110 | e2-micro | Ubuntu 22.04 LTS | 10 GB
+    Red: net-ga110 / subnet-ga110 | IP externa efímera
+    Etiquetas: linux-ssh
+    Metadatos > Claves SSH > Agregar elemento:
+      ubuntu:ssh-rsa AAAA... usuario-ubuntu-ga110
+  -> Crear.
+  Nota: el prefijo "ubuntu:" es importante: el guest agent de GCP crea ese usuario
+  con la clave. Si pegas solo la clave, GCP deduce el usuario del comentario.
+
+  Probar desde local:
+    ssh -i usuario-ubuntu-ga110.pem ubuntu@<IP_EXTERNA_mv-p1>
+
+3.4 USUARIO gerente CON SU PROPIA CLAVE
+  Primero generamos su clave en local:
+    ssh-keygen -t rsa -b 4096 -f gerente-ga110.pem -N "" -C gerente
+  Dentro de mv-p1-ga110 (con la clave de ubuntu):
+    sudo adduser gerente                 # te pide contraseña y datos (Enter para saltar)
+    sudo usermod -aG sudo gerente        # privilegios de administrador
+    sudo mkdir -p /home/gerente/.ssh
+    # pega aquí el CONTENIDO de gerente-ga110.pub
+    echo "ssh-rsa AAAA... gerente" | sudo tee -a /home/gerente/.ssh/authorized_keys
+    sudo chown -R gerente:gerente /home/gerente/.ssh
+    sudo chmod 700 /home/gerente/.ssh && sudo chmod 600 /home/gerente/.ssh/authorized_keys
+  Probar desde local:
+    ssh -i gerente-ga110.pem gerente@<IP_EXTERNA_mv-p1>
+    sudo whoami       # debe devolver root
+
+  PREGUNTA DEL PDF: ¿qué pasa si gerente usa la clave de ubuntu?
+    "Permission denied (publickey)". Las claves son POR USUARIO: la clave pública de
+    ubuntu está en /home/ubuntu/.ssh/authorized_keys, no en la de gerente. Aunque la
+    clave sea válida, sshd la comprueba solo contra las claves autorizadas del usuario
+    al que intentas entrar.
+
+*********************************************************
+BLOQUE 4 — SEGUNDA MV LINUX: CONTRASEÑA + SHELLINABOX (apdo 7)
+*********************************************************
+
+4.1 CREAR mv-p2-ga110 (consola)
+  Nombre: mv-p2-ga110 | e2-micro | Ubuntu 22.04 | 10 GB
+  Red: net-ga110 / subnet-ga110 | IP externa efímera
+  Etiquetas: SOLO shellinabox-ga110 (NO linux-ssh: así el puerto 22 está bloqueado
+  desde Internet sin necesidad de regla de denegación).
+  Metadatos > Claves SSH: pon la de ubuntu para poder entrar la primera vez.
+
+4.2 DAR CONTRASEÑA SEGURA A ubuntu (SSH)
+  Entramos una vez con la clave:
+    ssh -i usuario-ubuntu-ga110.pem ubuntu@<IP_EXTERNA_mv-p2>
+    sudo passwd ubuntu                 # escribe dos veces la contraseña segura
+  Si quieres comprobar que la contraseña funciona por SSH antes de cerrar el puerto:
+    echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/00-password-auth.conf
+    sudo systemctl restart ssh
+    ssh ubuntu@<IP_EXTERNA_mv-p2>       # desde local: ahora pide contraseña
+
+4.3 INSTALAR Y CONFIGURAR shellinabox EN EL PUERTO 80
+  Dentro de mv-p2-ga110:
+    sudo apt update && sudo apt install -y shellinabox ncurses-term
+    sudo nano /etc/default/shellinabox
+  Dejar exactamente:
+    SHELLINABOX_PORT=80
+    SHELLINABOX_ARGS="--no-beep --disable-ssl"
+  La nota 7 del PDF pide DESACTIVAR SSL y reiniciar el servicio (si no, el navegador
+  muestra un certificado autofirmado que molesta en la demo):
+    sudo systemctl restart shellinabox
+    sudo systemctl enable shellinabox
+  Si no arranca por permisos para enlazar el puerto 80 (menos de 1024):
+    sudo setcap 'cap_net_bind_service=+ep' $(which shellinaboxd)
+    sudo systemctl restart shellinabox
+
+4.4 ABRIR EL PUERTO 80 SOLO PARA ESTA MV (consola)
+    Nombre: allow-shellinabox-ga110 | Red: net-ga110 | Entrada | Permitir
+    Destino: etiqueta shellinabox-ga110 | Origen: 0.0.0.0/0 | TCP 80
+
+4.5 VERIFICACIÓN Y DEMOSTRACIÓN
+  - Navegador: http://<IP_EXTERNA_mv-p2>/ -> pantalla de login de shellinabox.
+    Entrar con usuario ubuntu y su contraseña (PAM).
+  - Si dentro del terminal sale "Error opening terminal: xterm-kitty":
+      export TERM=xterm-256color
+  - Desde local, comprobar que SSH está bloqueado:
+      ssh -o ConnectTimeout=5 ubuntu@<IP_EXTERNA_mv-p2>
+    Da timeout: no tiene el tag linux-ssh y no hay regla tcp:22 para su tag.
+    Es EXACTAMENTE lo que pide el enunciado ("no permitirá conexión vía SSH").
+
+*********************************************************
+BLOQUE 5 — IMAGEN PRIVADA (apdo 8)
+*********************************************************
+
+5.1 CREAR LA IMAGEN (consola, recomendado)
+  Parar primero la MV para que la imagen sea consistente:
+  Compute Engine -> Instancias -> mv-p2-ga110 -> Detener.
+  Compute Engine -> Instancias -> mv-p2-ga110 -> Crear imagen:
+    Nombre: mi-imagen-ga110
+    Ubicación: us-central1 (o multirregional; multirregional puede costar más)
+  -> Crear.
+  Equivalente:
+    gcloud compute images create mi-imagen-ga110 \
+      --source-instance=mv-p2-ga110 --source-instance-zone=us-central1-a
+
+5.2 COMPROBAR QUE NO ES PÚBLICA Y CASO PRÁCTICO
+  IAM -> mi-imagen-ga110 -> Comprobar permisos: solo tu cuenta/proyecto; NO "allUsers".
+  Caso práctico para el vídeo: "si mv-p2 se corrompe, levanto una MV nueva desde
+  mi-imagen-ga110 y ya tiene shellinabox instalado; sirve como plantilla de recuperación
+  y para clonar entornos de clase sin repetir la instalación".
+
+*********************************************************
+BLOQUE 6 — APAGADO AUTOMÁTICO (apdo 9)
+*********************************************************
+
+6.1 QUÉ PIDE Y CÓMO HACERLO SIN COMPLICACIONES
+  El enunciado pide "configurar el apagado automático de mv-wp1-login" e investigar
+  la forma autónoma. Como es Windows, crontab dentro de la MV no existe: se hace
+  desde fuera. Dos opciones válidas:
+
+  Opción A (la más simple de explicar): cron en mv-p1-ga110 (Linux, siempre encendida
+  durante la demo) que llama a gcloud:
+    sudo crontab -e
+    0 20 * * * /usr/bin/gcloud compute instances stop mv-wp1-ga110 --zone=us-central1-a --quiet
+  Requisito: esa MV tiene una cuenta de servicio con rol roles/compute.instanceAdmin.v1
+  (IAM -> Cuentas de servicio -> asignar rol al proyecto). Comprueba con:
+    gcloud compute instances stop mv-wp1-ga110 --zone=us-central1-a --quiet
+
+  Opción B ( plataforma, sin depender de ninguna MV): Cloud Scheduler -> Crear trabajo
+  cron "0 20 * * *", zona Europe/Madrid, destino Pub/Sub -> Cloud Run/Function que
+  llama a compute.instances.stop. Más robusto, pero más recursos que crear y limpiar.
+
+6.2 PREGUNTAS DEL PDF (respuestas para el vídeo)
+  - "¿Ha detectado la plataforma que se apagó la MV?" Sí: Compute Engine muestra
+    TERMINATED, deja de facturar cómputo y sigue facturando el disco de arranque.
+  - "¿Diferencias con un crontab en mv-p2 para autoapagarse?" El cron INTERNO solo
+    corre si el sistema encendido y el reloj/servicio funcionan; si el SO se cuelga,
+    no se apaga y sigue cobrando. Un cron/scheduler EXTERNO (gcloud o Cloud Scheduler)
+    funciona aunque la MV esté colgada, siempre que la identidad que lo ejecuta tenga
+    permisos. Por eso la opción A es mejor que un cron dentro de la propia Windows.
+
+*********************************************************
+LIMPIEZA OBLIGATORIA (el enunciado la exige)
+*********************************************************
+
+Orden: primero borrar MVs (para liberar la IP), luego imagen, reglas de firewall y red.
+  gcloud compute instances delete mv-wp1-ga110 --zone=us-central1-a --delete-disks=all --quiet
+  gcloud compute instances delete mv-p1-ga110  --zone=us-central1-a --delete-disks=all --quiet
+  gcloud compute instances delete mv-p2-ga110  --zone=us-central1-a --delete-disks=all --quiet
+  gcloud compute images delete mi-imagen-ga110 --quiet
+  gcloud compute addresses delete ip-mv-wp1-ga110 --region=us-central1 --quiet
+  gcloud compute firewall-rules delete acceso-escritorio-remoto-ga110 --quiet
+  gcloud compute firewall-rules delete acceso-ssh-ga110 --quiet
+  gcloud compute firewall-rules delete allow-shellinabox-ga110 --quiet
+  gcloud compute networks subnets delete subnet-ga110 --region=us-central1 --quiet
+  gcloud compute networks delete net-ga110 --quiet
+  # borrar también las claves locales si no las necesitas:
+  rm -f usuario-ubuntu-ga110.pem usuario-ubuntu-ga110.pem.pub gerente-ga110.pem gerente-ga110.pem.pub
+
+Verificación final: no queda ninguna MV, ni IP estática, ni imagen propia; la red
+"default" y sus reglas default-* siguen intactas.

@@ -1,0 +1,736 @@
+PRÁCTICA 6 ARSO — DESARROLLO PASO A PASO (DETALLADO, CONSOLA WEB)
+=====================================================
+Alumno/sufijo: ga110
+Proyecto GCP: arso-lab-ga110-2
+Cuenta: gauteri0304@gmail.com
+Fecha guía: 2026-12-19
+Fuente: ARSO/Practica_6_ARSO_Enunciado.pdf + ARSO/Practica_6/Guia_Practica_6_ARSO.md
+
+OBJETIVO
+--------
+Practicar con: redes VPC (por defecto / automática / personalizada), reglas de firewall
+por tags, conectividad entre VPCs, servidor web Apache+SSL, imagen personalizada,
+plantilla, grupo de instancias administrado (MIG) con autoescalado y balanceador de carga.
+
+REGLA DE ORO DE ESTA GUÍA
+-------------------------
+- Todo se configura desde la CONSOLA WEB de GCP (https://console.cloud.google.com/),
+  no desde Cloud Shell. La terminal local (gcloud/ssh) se usa solo cuando el propio
+  enunciado lo pide (generar clave SSH, instalar Apache, pruebas ping/traceroute/ab).
+- Nombre de recursos: sustituir "login" por "ga110". Los tags de red del enunciado se
+  dejan LITERALES: allow-defaults, http-server, https-server.
+- Coste: usar siempre e2-micro y disco estándar 10 GB. IPs efímeras. Sin snapshots,
+  sin Cloud NAT, sin discos equilibrados. El balanceador (lo más caro, ~0,025 $/h) se
+  crea y se BORRA el mismo día.
+- Orden crítico (Bloque 3): MV -> imagen -> plantilla -> MIG sin autoescalado -> LB -> activar autoescalado.
+- Para que el autoescalado escale con Apache Bench (apdo 15): backend en modo TASA (RPS, p. ej. 50 por instancia)
+  + señal del autoscaler "Uso del equilibrio de carga HTTP(S)". Si el backend está en modo UTILIZACIÓN, escala por CPU y ab no lo dispara.
+
+ESTADO PREVIO / CONFLICTO CON P4 (RESUELTO)
+-------------------------------------------
+Antes de empezar P6, la P4 se limpió conservando SOLO:
+  - imagen-mikrotik-ga110 (READY)  y  bucket gs://arso-lab-ga110-2-chr
+No quedan VMs, discos, redes net-ga110/net2-ga110 ni reglas de P4. Solo existe la red
+"default" y sus reglas default-*. Esto es necesario porque P6 reutiliza los nombres
+net-ga110/net2-ga110 con OTRA topología:
+  - P4 (borrada): net-ga110 custom 10.0.0.0/24 (us-central1), net2-ga110 custom 192.168.2.0/24.
+  - P6 (a crear): net-ga110 AUTOMÁTICA; net2-ga110 CUSTOM con 192.168.5.0/24 (us-east1),
+    192.168.3.0/24 (us-east1), 192.168.7.0/24 (us-west1).
+Si reaparecen recursos de P4, bórralos antes (VMs/discos -> rutas -> reglas -> subredes -> redes).
+
+*********************************************************
+BLOQUE 0 — PREPARACIÓN (consola) — 15-20 min, 0 €
+*********************************************************
+
+0.1 FACTURACIÓN Y PRESUPUESTO
+  Consola -> menú ☰ -> Facturación -> Información general: comprobar crédito.
+  ☰ -> Facturación -> Presupuestos y alertas -> Crear presupuesto:
+    nombre "presupuesto-arso", ámbito proyecto arso-lab-ga110-2, importe 1 €,
+    alertas al 50/90/100%. (Opcional otro de 5 €). No corta el gasto, solo avisa.
+
+0.2 COMPARTIR PROYECTO CON EL PROFESOR
+  ☰ -> IAM y administración -> IAM -> "Conceder acceso"
+    Principal: jsanjuan@ual.es
+    Rol: Propietario (Owner) -> Guardar.
+
+0.3 REVISAR CUOTAS
+  ☰ -> IAM y administración -> Cuotas y límites del sistema.
+  Filtrar: "CPUs (all regions)" >= 10; "CPUs" en us-east1 (necesitas ~4 e2-micro) y us-west1 (1).
+  En Free Trial no se puede pedir aumento.
+
+0.4 INVENTARIO / LIMPIEZA (no borrar "default" ni la imagen mikrotik ni el bucket)
+  Revisar en consola (en este orden) y borrar restos:
+    Compute Engine -> Instancias de VM (todas las zonas)          (borrar VMs)
+    Compute Engine -> Grupos de instancias                        (MIGs huérfanos)
+    Compute Engine -> Plantillas de instancias
+    Compute Engine -> Discos                                       (discos sueltos facturan)
+    Compute Engine -> Imágenes                                     (no borrar imagen-mikrotik-ga110)
+    Compute Engine -> Snapshots
+    Red de VPC -> Direcciones IP                                   (estáticas RESERVADAS sin usar)
+    Red de VPC -> Reglas de firewall                               (las propias, no default-*)
+    Red de VPC -> Redes VPC                                        (no borrar default)
+    Servicios de red -> Balanceo de cargas
+    Servicios de red -> Cloud NAT / Routers
+  Objetivo: que solo quede "default" (+ sus reglas) y la imagen mikrotik.
+
+0.5 CLAVE SSH ga110-ssh-key (requisito del enunciado; se hace en terminal LOCAL, no Cloud Shell)
+  El enunciado exige "acceso por SSH utilizando un fichero de clave asimétrica denominado login-ssh-key"
+  => nombre real: ga110-ssh-key. NO usar el botón SSH de la consola como entrega (genera claves de Google).
+
+  En tu terminal local:
+    mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    ssh-keygen -t ed25519 -C "ga110@ual" -f ~/.ssh/ga110-ssh-key -N ""
+    chmod 600 ~/.ssh/ga110-ssh-key
+    cat ~/.ssh/ga110-ssh-key.pub
+
+  Se crean dos ficheros: ga110-ssh-key (PRIVADA, nunca se sube) y ga110-ssh-key.pub (PÚBLICA).
+
+  Subir la clave pública al proyecto (consola, una sola vez, vale para todas las MVs):
+    Consola -> Compute Engine -> Metadatos -> pestaña "Claves SSH" -> Editar -> Añadir elemento.
+    Pegar la línea pero CAMBIANDO el comentario final por el usuario:
+      ssh-ed25519 AAAAC3...<clave>... ga110
+    (tipo + clave + espacio + "ga110" al final). NO uses el formato "ga110:ssh-ed25519..." en la consola
+    (ese formato es solo para gcloud). Guardar. Esperar 1-2 min a que el guest agent la propague.
+
+  OS Login: debe estar DESACTIVADO (si no, ignora la clave de metadatos).
+    Consola -> Compute Engine -> Metadatos: que NO fuerce OS Login a TRUE.
+    Y en CADA MV (al crearla): Opciones avanzadas -> Seguridad -> desmarcar
+    "Controlar el acceso a la VM mediante permisos de IAM" (OS Login) y desmarcar
+    "Bloquear claves SSH de todo el proyecto".
+    (Si una instancia ya tiene enable-oslogin=TRUE en sus metadatos, gana sobre el proyecto.)
+
+  Conexión (cuando exista la MV):  ssh -i ~/.ssh/ga110-ssh-key ga110@<IP_EXTERNA>
+  Si "Connection timed out" => casi siempre es el FIREWALL (origen de default-allow-ssh no cubre tu IP),
+  no la clave. Comprobar en Red de VPC -> Reglas de firewall -> default-allow-ssh -> Rangos de origen.
+
+*********************************************************
+BLOQUE 1 — REDES POR DEFECTO, AUTOMÁTICAS Y PERSONALIZADAS (apdos 1-4)
+*********************************************************
+Duración ~60-75 min. Coste ~0 (1 MV e2-micro ~1 h). Hacer en consola.
+
+-----------------------------------------------------------------
+4.1 (APDO 1) — Crear MV servidor-ga110 en la red por defecto
+-----------------------------------------------------------------
+Consola -> Compute Engine -> Instancias de VM -> "Crear instancia".
+
+  Nombre: servidor-ga110
+  Región/zona: us-central1 / us-central1-a (anota la zona REAL que quede; importa para ssh/gcloud)
+  Tipo de máquina: serie E2 -> e2-micro (2 vCPU compartidas, 1 GB)
+  Disco de arranque: "Cambiar" -> Ubuntu 24.04 LTS (x86/64), Tipo de disco de arranque: Disco persistente estándar, Tamaño 10 GB -> Seleccionar
+  Firewall: MARCAR "Permitir tráfico HTTP" y "Permitir tráfico HTTPS"
+  Opciones avanzadas -> Redes -> Etiquetas de red: añadir también "allow-ssh" (para que te aplique default-allow-ssh)
+     (Si no lo pones, default-allow-ssh tiene target tag allow-ssh y NO te dejará entrar por SSH.)
+  Opciones avanzadas -> Redes -> Interfaces de red: default / default, IP externa efímera
+  Opciones avanzadas -> Seguridad: OS Login DESMARCADO; "Bloquear claves SSH de proyecto" DESMARCADO.
+  -> Crear.
+
+Comprobaciones (consola y terminal local):
+  - En la lista de instancias verás IP interna (10.128.x.x) e IP externa efímera.
+  - Verifica la regla SSH cubre tu caso: Consola -> Red de VPC -> Reglas de firewall -> default-allow-ssh
+      debe tener Origen 0.0.0.0/0 y Destinos "Tags de destino especificados: allow-ssh".
+      Como la VM tiene tag allow-ssh, aplica.
+  - Conexión SSH (terminal local, NO Cloud Shell):
+      ssh -i ~/.ssh/ga110-ssh-key ga110@<IP_EXTERNA_servidor-ga110>
+    (primera vez: "yes" a la huella). Dentro:
+      whoami        -> ga110
+      ip -4 a       -> IP interna de la subred default
+      sudo -n true && echo "sudo OK"
+      hostname      -> servidor-ga110
+
+  DIAGNÓSTICO rápido si falla SSH:
+    - "Connection timed out": firewall/origen. Revisa default-allow-ssh (origen 0.0.0.0/0?) y que la VM tenga tag allow-ssh.
+    - "Permission denied (publickey)": la clave no llegó o OS Login activo. Revisa Metadatos->Claves SSH (formato "... ga110")
+      y que la instancia no tenga enable-oslogin=TRUE. Espera 1-2 min.
+    - "Host identification changed": IP efímera reutilizada -> ssh-keygen -R <IP>.
+    - Añade -o IdentitiesOnly=yes si ofrece muchas claves.
+
+-----------------------------------------------------------------
+4.2 (APDO 2) — Rutas de la red por defecto
+-----------------------------------------------------------------
+Consola -> Red de VPC -> Rutas. Filtra por red "default".
+
+Qué verás:
+  - Ruta por defecto: Destino 0.0.0.0/0, Siguiente salto "default-internet-gateway", prioridad 1000.
+    Es GLOBAL (aplica a toda la VPC). Permite salir a Internet.
+  - Rutas de subred: una por cada subred de la red default (en modo auto hay una por región, ~40).
+    Siguiente salto = la propia VPC. Sirven para el tráfico interno entre subredes de la misma VPC.
+
+Para la demo/vídeo (desde servidor-ga110 por SSH):
+  sudo apt update && sudo apt install -y traceroute iputils-ping
+  ping -c 4 8.8.8.8
+  sudo traceroute -I 8.8.8.8
+  ip route
+    -> muestra "default via 10.x.x.1 dev ens4" (primer salto = puerta de enlace de la subred).
+    -> traceroute muestra ese salto y luego saltos de la red de Google (no verás tu ISP).
+
+Pregunta del enunciado:
+  "¿Función de 0.0.0.0/0? ¿Qué ocurriría si se elimina?"
+  - Es la ruta por defecto a Internet (cualquier destino no cubierto por ruta más específica).
+  - Si se elimina: la MV pierde salida a Internet (ping 8.8.8.8 / apt update fallan) porque no hay
+    siguiente salto hacia fuera. El tráfico interno de la VPC sigue (rutas de subred). GCP puede
+    recrearla al reiniciar en algunos casos; si no, se recrea a mano (destino 0.0.0.0/0, next hop
+    default-internet-gateway). (No hace falta borrarla en la práctica real; basta explicarlo; si la
+    borras para grabar, recréala.)
+
+-----------------------------------------------------------------
+4.3 (APDO 3) — Red automática net-ga110
+-----------------------------------------------------------------
+Consola -> Red de VPC -> Redes de VPC -> "Crear red de VPC".
+  Nombre: net-ga110
+  Modo de creación de subred: AUTOMÁTICO
+  Reglas de firewall: marcar las 4 (para que existan en la red): permitir ICMP interna, permitir SSH, permitir RDP, permitir tráfico interno (las equivalentes a default-allow-*)
+    (En la consola suelen aparecer como: "allow-custom" interno, "allow-ssh", "allow-rdp", "allow-icmp" / según UI;
+     si la UI no las ofrece al crear, créalas después en "Reglas de firewall" replicando las de default pero con red=net-ga110).
+  Rango de IPv4 dinámico: por defecto (10.128.0.0/9) -> Crear.
+
+Verificación:
+  Red de VPC -> Redes VPC -> net-ga110: verás una subred por región (todas nombradas "net-ga110").
+  Red de VPC -> Rutas, filtro red net-ga110: verás ~40 rutas de subred + 1 ruta 0.0.0.0/0 (next hop default-internet-gateway).
+  Red de VPC -> Reglas de firewall, filtro red net-ga110: verás las reglas creadas.
+
+NOTA: las reglas automáticas se crean con origen 0.0.0.0/0. Comprueba el origen de la de SSH (como en 4.1).
+
+-----------------------------------------------------------------
+4.4 (APDO 4) — Red personalizada net2-ga110 (3 subredes)
+-----------------------------------------------------------------
+Consola -> Red de VPC -> Redes de VPC -> "Crear red de VPC".
+  Nombre: net2-ga110
+  Modo de creación de subred: PERSONALIZADO
+  Reglas de firewall: NINGUNA (las creamos en el Bloque 2).
+
+  Añadir subred (botón "Nueva subred") tres veces:
+    1) Nombre: subnet2-1a-ga110 | Región: us-east1  | Rango IPv4: 192.168.5.0/24
+    2) Nombre: subnet2-1b-ga110 | Región: us-east1  | Rango IPv4: 192.168.3.0/24  (misma región, rango distinto: válido)
+    3) Nombre: subnet2-2-ga110  | Región: us-west1  | Rango IPv4: 192.168.7.0/24
+  -> Crear.
+
+Verificación:
+  Red de VPC -> net2-ga110: 3 subredes.
+  Red de VPC -> Rutas, filtro net2-ga110: 3 rutas de subred + 1 ruta 0.0.0.0/0 (GCP la crea automáticamente).
+  Los rangos NO se solapan entre sí ni con 10.128.0.0/9.
+
+CIERRE BLOQUE 1:
+  - Anota IPs. Puedes detener servidor-ga110 (Compute Engine -> seleccionar -> Detener) para ahorrar.
+  - Material para VÍDEO 1 listo (rutas de default/net-ga110/net2-ga110 y explicación).
+
+
+*********************************************************
+BLOQUE 2 — SEGURIDAD Y CONECTIVIDAD ENTRE REDES (apdos 5-8)
+*********************************************************
+Duración ~90-120 min. 5 MVs e2-micro. Hacer en consola.
+
+IDEA CLAVE (para argumentar en vídeo):
+- Hay 3 VPCs independientes (default, net-ga110, net2-ga110). NO hay conectividad entre VPCs
+  sin VPC peering / VPN. Por tanto, entre VPCs distintas: el DNS interno NO resuelve nombres de
+  otra VPC y las IPs INTERNAS no son alcanzables. La conectividad entre VPCs se prueba por IP EXTERNA.
+- Dentro de la MISMA VPC, el DNS interno sí resuelve y la IP interna es alcanzable (si el firewall lo permite).
+
+-----------------------------------------------------------------
+5.1 (APDO 5) — Regla permitir-ssh-icmp-ga110 (red net2-ga110)
+-----------------------------------------------------------------
+Consola -> Red de VPC -> Firewall -> "Crear regla de firewall".
+  Nombre: permitir-ssh-icmp-ga110
+  Red: net2-ga110
+  Dirección del tráfico: Entrada (Ingress)
+  Acción en caso de coincidencia: Permitir
+  Destinos: "Etiquetas de destino especificadas"
+  Etiquetas de destino: allow-defaults          (LITERAL, tal cual)
+  Filtro de origen: Rangos de IPv4
+  Rangos de IPv4 de origen: 0.0.0.0/0
+  Protocolos y puertos: "Protocolos y puertos especificados"
+      marcar TCP -> puertos 22,3389
+      marcar "Otros protocolos" / Otro -> escribir: icmp   (o marcar ICMP si aparece)
+  Prioridad: 1000
+  -> Crear.
+
+IMPORTANTE: esta regla SOLO se aplica a instancias que tengan el tag de red "allow-defaults".
+Es el mecanismo que se demuestra en el vídeo (tag vs toda la red).
+
+-----------------------------------------------------------------
+5.2 — Regla temporal admin-ssh-ga110 (para administrar mv3 en net2)
+-----------------------------------------------------------------
+Sin esta regla no podrás entrar por SSH a MVs de net2-ga110 (net2 no tiene reglas por defecto).
+Se hace con TAG para no romper la demo de "mv4 no admite SSH".
+
+Consola -> Red de VPC -> Firewall -> Crear regla de firewall.
+  Nombre: admin-ssh-ga110
+  Red: net2-ga110
+  Dirección: Entrada | Permitir
+  Destinos: Etiquetas de destino especificadas -> admin-ssh
+  Origen: Rangos IPv4 -> 0.0.0.0/0   (laboratorio; si quieres mínimo privilegio usa TU_IP/32,
+         pero entonces el botón SSH de consola puede fallar y si tu IP cambia dejará de entrar)
+  Protocolos y puertos: TCP 22
+  -> Crear.
+
+-----------------------------------------------------------------
+5.3 (APDO 6) — Crear las 5 MVs
+-----------------------------------------------------------------
+Consola -> Compute Engine -> Instancias de VM -> Crear instancia (repetir 5 veces).
+Base común: E2 e2-micro, Ubuntu 24.04 LTS, disco estándar 10 GB, IP externa EFÍMERA, SIN marcar HTTP/HTTPS.
+Opciones avanzadas -> Seguridad: OS Login desmarcado, no bloquear claves de proyecto.
+(Opcional cómodo: añade también tag allow-ssh en las de default/net-ga110 si quieres que la regla default-allow-ssh
+les aplique; en default/net-ga110 ya existe regla ssh por defecto con tag allow-ssh — la MV debe llevar el tag).
+
+| MV          | Red        | Subred             | Zona         | Etiquetas de red (Tags) |
+|-------------|------------|--------------------|--------------|-------------------------|
+| mv1-ga110   | default    | default            | us-east1-b   | allow-ssh               |
+| mv2-ga110   | net-ga110  | net-ga110          | us-east1-b   | allow-ssh               |
+| mv3-ga110   | net2-ga110 | subnet2-1a-ga110   | us-east1-b   | admin-ssh               |
+| mv4-ga110   | net2-ga110 | subnet2-1b-ga110   | us-east1-c   | (ninguno)               |
+| mv5-ga110   | net2-ga110 | subnet2-2-ga110    | us-west1-a   | (ninguno)               |
+
+Notas:
+- Los tags se ponen en "Opciones avanzadas -> Redes -> Etiquetas de red".
+- mv3 lleva admin-ssh para poder entrar por SSH; NO lleva allow-defaults todavía (lo pondrás en 5.4).
+- Anota en una tabla la IP INTERNA y EXTERNA de las 5 (las necesitarás en todas las pruebas).
+
+Preparar herramientas (por SSH en las MVs que uses; terminal local):
+  ssh -i ~/.ssh/ga110-ssh-key ga110@<IP_EXTERNA_mvX>
+  sudo apt update && sudo apt install -y traceroute iputils-ping
+
+-----------------------------------------------------------------
+5.4 (APDO 7a) — Pruebas desde mv1-ga110
+-----------------------------------------------------------------
+Conéctate a mv1 (SSH). Ejecuta:
+
+  # por nombre de host
+  ping -c 3 mv2-ga110
+  ping -c 3 mv3-ga110
+
+  # por IP interna
+  ping -c 3 <IP_INTERNA_mv2>
+  ping -c 3 <IP_INTERNA_mv3>
+
+  # por IP externa
+  ping -c 3 <IP_EXTERNA_mv2>
+  ping -c 3 <IP_EXTERNA_mv3>
+
+Resultado esperado y POR QUÉ (esto es lo que explicas en vídeo):
+  ping mv2-ga110 (nombre)        -> FALLA "Name or service not known"  (DNS interno es por VPC; mv2 está en net-ga110)
+  ping mv3-ga110 (nombre)        -> FALLA (mv3 está en net2-ga110, otra VPC)
+  ping IP_INTERNA_mv2            -> FALLA 100% pérdida (VPCs distintas, sin peering)
+  ping IP_INTERNA_mv3            -> FALLA 100% pérdida
+  ping IP_EXTERNA_mv2            -> OK (net-ga110 tiene regla default-allow-icmp desde 0.0.0.0/0)
+  ping IP_EXTERNA_mv3            -> FALLA (net2-ga110 NO tiene regla ICMP para mv3; mv3 no tiene tag allow-defaults)
+
+Habilitar regla permitir-ssh-icmp-ga110 sobre mv3 (lo pide el enunciado):
+  Consola -> Compute Engine -> Instancias de VM -> mv3-ga110 -> EDITAR
+    -> Etiquetas de red: añadir "allow-defaults" (quedará con admin-ssh, allow-defaults)
+  -> Guardar. Esperar 1-2 min.
+  Desde mv1:  ping -c 3 <IP_EXTERNA_mv3>   -> ahora OK.
+
+-----------------------------------------------------------------
+5.5 (APDO 7b) — Pruebas desde mv3-ga110
+-----------------------------------------------------------------
+Conéctate a mv3 (tiene tag admin-ssh, por eso puedes).
+
+  ping -c 3 mv4-ga110
+  ping -c 3 <IP_INTERNA_mv4>
+  ping -c 3 <IP_EXTERNA_mv4>
+  ping -c 3 mv5-ga110
+  ping -c 3 <IP_INTERNA_mv5>
+  ping -c 3 <IP_EXTERNA_mv5>
+
+Resultado esperado:
+  mv4/mv5 por NOMBRE    -> RESUELVE (misma VPC net2-ga110) pero 100% pérdida (ICMP bloqueado: mv4/mv5 no tienen tag allow-defaults)
+  mv4/mv5 por IP interna -> 100% pérdida (firewall; sin regla que cubra a mv4/mv5)
+  mv4/mv5 por IP externa -> 100% pérdida (mismo motivo)
+  SSH a mv4: ssh -i ~/.ssh/ga110-ssh-key ga110@<IP_EXTERNA_mv4> -> FALLA (timeout; mv4 no tiene tag admin-ssh ni allow-defaults)
+
+Ahora cambiar el alcance de la regla (lo pide el enunciado):
+  Consola -> Red de VPC -> Firewall -> permitir-ssh-icmp-ga110 -> EDITAR
+    Destinos: cambiar a "Todas las instancias de la red"
+  -> Guardar. Esperar 1-2 min.
+  Repite desde mv3:
+    ssh -i ~/.ssh/ga110-ssh-key ga110@<IP_EXTERNA_mv4>   -> ahora ENTRA
+    (desde mv4) ping -c 3 <IP_INTERNA_mv5>                 -> ahora OK
+
+Argumento de vídeo: misma regla, dos alcances (por tag vs toda la red).
+
+-----------------------------------------------------------------
+5.6 (APDO 8) — Aislamiento selectivo
+-----------------------------------------------------------------
+Requisito: desde mv1-ga110 debe haber ping a mv2-ga110 y mv5-ga110, pero NO a mv3-ga110 ni mv4-ga110.
+
+Configuración (consola):
+  1) Editar regla permitir-ssh-icmp-ga110 (red net2-ga110):
+       Destinos: "Etiquetas de destino especificadas" -> allow-defaults
+       Origen (Rangos IPv4): <IP_EXTERNA_mv1>/32      (SOLO la IP externa de mv1)
+       Protocolos: icmp (puedes dejar tcp 22,3389)
+     Guardar.
+  2) Tags de instancias:
+       mv5-ga110 -> EDITAR -> añadir tag allow-defaults (para que mv1 pueda hacerle ping)
+       mv3-ga110 -> EDITAR -> QUITAR allow-defaults (déjale solo admin-ssh si quieres seguir entrando por SSH;
+                    si le quitas todo, no podrás entrar por SSH a mv3)
+       mv4-ga110 -> sin tags
+       mv2-ga110 -> nada (ya responde por default-allow-icmp de la red default/net-ga110)
+
+Verificación (desde mv1):
+  ping -c 3 <IP_EXTERNA_mv2>   -> OK  (regla icmp de default/net-ga110)
+  ping -c 3 <IP_EXTERNA_mv5>   -> OK  (regla permitir-ssh-icmp-ga110 aplica a tag allow-defaults y origen = IP de mv1)
+  ping -c 3 <IP_EXTERNA_mv3>   -> NO  (mv3 ya no tiene tag allow-defaults)
+  ping -c 3 <IP_EXTERNA_mv4>   -> NO  (mv4 no tiene tag)
+
+Aclaración obligatoria en la explicación: por NOMBRE y por IP INTERNA no funciona entre VPCs distintas
+(sin peering). El ping entre VPCs se demuestra por IP EXTERNA.
+
+CIERRE BLOQUE 2:
+  - GRABA los vídeos 2 y 3 ANTES de apagar (al detener MVs cambian las IPs efímeras y la regla /32 de mv1 queda obsoleta).
+  - Luego: Compute Engine -> Instancias de VM -> seleccionar las 5 -> Detener (o borrar si ya grabaste).
+
+*********************************************************
+BLOQUE 3 — SERVIDOR WEB, IMAGEN, CLÚSTER Y AUTOESCALADO (apdos 9-15)
+*********************************************************
+Duración ~90-120 min. Todo en us-central1 (una sola zona). Coste bajo pero el LB cuesta ~0,025 $/h: CREAR y BORRAR el mismo día.
+
+ORDEN ESTRICTO (no alterar):
+  1) Crear MV servidorweb-ga110 (con disco que NO se borre al eliminar la MV)
+  2) Instalar Apache + SSL
+  3) Eliminar la MV conservando el disco -> crear imagen -> borrar el disco
+  4) Crear plantilla desde la imagen
+  5) Crear MIG zonal SIN autoescalado (y sin reparación automática aún)
+  6) Crear balanceador HTTP(S) + health check + backend
+  7) Activar autoescalado y reparación automática en el MIG
+  8) Probar acceso por IP del LB
+  9) MV de prueba de carga + ab
+
+-----------------------------------------------------------------
+6.1 (APDO 9) — Crear MV servidorweb-ga110
+-----------------------------------------------------------------
+Consola -> Compute Engine -> Instancias de VM -> Crear instancia.
+  Nombre: servidorweb-ga110
+  Región/zona: us-central1 / us-central1-a (elige una y sé consistente)
+  Tipo: E2 -> e2-micro
+  Disco de arranque: Ubuntu 24.04 LTS, Disco persistente ESTÁNDAR, 10 GB
+  Firewall: MARCAR "Permitir tráfico HTTP" y "Permitir tráfico HTTPS"
+  Redes -> Etiquetas de red: http-server,https-server,allow-ssh (útil para entrar por SSH)
+  Redes -> Interfaz de red: default, IP externa efímera
+  Seguridad: OS Login desmarcado.
+
+  *** CRÍTICO (el enunciado lo pide) ***
+  Opciones avanzadas -> Discos -> (disco de arranque) DESMARCAR
+      "Eliminar el disco de arranque cuando se elimine la instancia".
+  Si no lo desmarcas, al borrar la MV se borra el disco y NO podrás crear la imagen.
+
+Crear. Anota la IP externa.
+
+-----------------------------------------------------------------
+6.2 (APDO 10) — Apache2 + SSL autofirmado
+-----------------------------------------------------------------
+Conéctate por SSH (terminal local):
+  ssh -i ~/.ssh/ga110-ssh-key ga110@<IP_EXTERNA_servidorweb-ga110>
+
+Ejecuta:
+  sudo apt update && sudo apt install -y apache2
+  sudo a2enmod ssl
+
+  # Certificado autofirmado (no hay dominio -> no puede ser de CA pública; esto es lo esperado)
+  sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+    -keyout /etc/ssl/private/apache-selfsigned.key \
+    -out /etc/ssl/certs/apache-selfsigned.crt \
+    -subj "/C=ES/ST=Almeria/L=Almeria/O=UAL/OU=ARSO/CN=servidorweb-ga110"
+
+  # Apuntar el sitio SSL por defecto al certificado creado
+  sudo sed -i \
+   -e 's|^\(\s*SSLCertificateFile\s*\).*|\1/etc/ssl/certs/apache-selfsigned.crt|' \
+   -e 's|^\(\s*SSLCertificateKeyFile\s*\).*|\1/etc/ssl/private/apache-selfsigned.key|' \
+   /etc/apache2/sites-available/default-ssl.conf
+
+  sudo a2ensite default-ssl
+  sudo apache2ctl configtest      # debe decir "Syntax OK"
+  sudo systemctl reload apache2
+
+Verificar:
+  curl -k -I https://localhost     # HTTP/1.1 200 OK
+  curl -I http://localhost         # 200
+
+Desde tu navegador (local):
+  http://<IP_EXTERNA_servidorweb-ga110>   -> página Apache por defecto (OK)
+  https://<IP_EXTERNA_servidorweb-ga110>  -> aviso "conexión no privada" (cert autofirmado) -> Avanzado -> Continuar -> página Apache. ESTO ES NORMAL.
+
+Si no carga desde fuera: revisa que la VM tenga tags http-server,https-server y que existan
+las reglas default-allow-http / default-allow-https en la red default (las vimos: existen).
+
+-----------------------------------------------------------------
+6.3 (APDO 11) — Borrar MV conservando disco -> crear imagen
+-----------------------------------------------------------------
+1) Consola -> Compute Engine -> Instancias de VM -> seleccionar servidorweb-ga110 -> ELIMINAR.
+   (Confirma. Como desmarcaste "eliminar disco de arranque", el disco NO se borra.)
+2) Consola -> Compute Engine -> Discos: comprueba que existe el disco "servidorweb-ga110"
+   en estado "Listo" y SIN "En uso por".
+3) Consola -> Compute Engine -> Imágenes -> "Crear imagen".
+     Nombre: imagen-servidorweb-ga110
+     Origen: Disco
+     Disco de origen: servidorweb-ga110
+     Ubicación: multirregional (o la que deje por defecto)
+   -> Crear. Esperar a estado "Listo" (2-5 min).
+4) Consola -> Compute Engine -> Discos -> seleccionar disco servidorweb-ga110 -> ELIMINAR.
+   (La imagen ya es independiente; borrar el disco ahorra coste.)
+
+-----------------------------------------------------------------
+6.4 (APDO 12) — Plantilla de instancia plantilla-servidorweb-ga110
+-----------------------------------------------------------------
+Consola -> Compute Engine -> Plantillas de instancias -> "Crear plantilla de instancia".
+  Nombre: plantilla-servidorweb-ga110
+  Ubicación: Regional / global según UI (la plantilla es global; la zona se decide en el MIG)
+  Tipo de máquina: E2 -> e2-micro
+  Disco de arranque -> Cambiar:
+      Pestaña "Imágenes personalizadas" -> Imagen: imagen-servidorweb-ga110
+      Tipo de disco de arranque: Disco persistente estándar
+      Tamaño: 10 GB -> Seleccionar
+  Firewall: permitir HTTP y HTTPS (o basta con los tags)
+  Opciones avanzadas -> Redes -> Etiquetas de red: http-server,https-server
+  Opciones avanzadas -> Redes -> interfaz de red: default, IP externa efímera (On)
+  -> Crear.
+
+-----------------------------------------------------------------
+6.5 (APDO 13a) — MIG clusterweb-ga110 (SIN autoescalado todavía)
+-----------------------------------------------------------------
+Consola -> Compute Engine -> Grupos de instancias -> "Crear grupo de instancias".
+  Nombre: clusterweb-ga110
+  Tipo: Grupo de instancias administrado (MIG)
+  Ubicación: "Instancias únicas" (ZONAL) -> Zona: us-central1-a
+    (NO regional: un MIG regional crea instancias mínimas por zona y cuesta más)
+  Plantilla de instancia: plantilla-servidorweb-ga110
+  Número de instancias: 1
+  Autoscaling: DESACTIVADO por ahora (se activa tras crear el LB)
+  Política de reparación automática / Comprobación de estado: ninguna por ahora (se configura tras crear el health check del LB)
+  -> Crear.
+
+Verificar: en Instancias de VM aparecerá una instancia del grupo (nombre tipo clusterweb-ga110-xxxx).
+Copia su IP externa y abre http://<IP> -> debe cargar Apache. (Confirma que la imagen/plantilla funciona.)
+
+-----------------------------------------------------------------
+6.6 (APDO 14) — Balanceador de carga balanceador-ga110
+-----------------------------------------------------------------
+Consola -> Servicios de red -> Balanceo de cargas -> "Crear balanceador de carga".
+  Tipo: Balanceador de cargas de aplicaciones (HTTP/S) -> Siguiente
+  Orientación al público: Público (externo) -> Siguiente
+  (Global / capa 7) -> "Configuración avanzada" / "Lo configuraré yo mismo".
+
+Nombre del balanceador: balanceador-ga110
+
+A) CONFIGURACIÓN DEL FRONTEND
+   "Configuración de frontend" -> "Agregar frontend IP y puerto"
+     Nombre: servidorweb-ga110-frontend
+     Protocolo: HTTP
+     Puerto: 80
+     Versión de IP: IPv4
+     Dirección IP: "Crear dirección IP" -> nombre ip-lb-ga110 (estática) O elegir Efímera.
+       (Si creas estática, recuerda BORRARLA al final; si es efímera, se libera al borrar el LB.)
+   -> Listo.
+
+B) CONFIGURACIÓN DEL BACKEND
+   "Configuración de backend" -> "Crear un servicio de backend"
+     Nombre: servidorweb-ga110-backend
+     Tipo de backend: Grupo de instancias
+     Protocolo: HTTP
+     Puerto con nombre: http
+     Tiempo de espera: 30 s (por defecto)
+     Backends -> "Agregar un backend":
+        Grupo de instancias: clusterweb-ga110 (zona us-central1-a)
+        Números de puerto: 80
+        Modo de balanceo: TASA (RPS / Rate)  <-- IMPORTANTE para que escale con ab
+        Máximo de RPS: 50
+        Alcance: por instancia
+        Capacidad máxima: 100%
+     Comprobación de estado -> "Crear una comprobación de estado":
+        Nombre: webserver-comp-estado-ga110
+        Protocolo: HTTP
+        Puerto: 80 (número de puerto)
+        Ruta de solicitud: /
+        Intervalo de comprobación: 10 s
+        Tiempo de espera: 5 s
+        Umbral correcto: 2
+        Umbral incorrecto: 3
+        -> Guardar
+     (Desmarca Cloud CDN si aparece, no hace falta. Deja afinidad de sesión en Ninguno.)
+   -> Crear.
+
+   NOTA CRÍTICA (por qué TASA y no UTILIZACIÓN):
+   - El autoscaler se configurará con la señal "Uso del equilibrio de carga HTTP(S)".
+   - Si el backend está en modo UTILIZACIÓN, esa señal se interpreta como CPU de la VM;
+     una página Apache estática no sube la CPU lo suficiente y el autoscaler NO escala.
+   - Si el backend está en modo TASA (RPS), la señal se interpreta como
+     RPS reales / (máximo RPS por instancia * nº instancias). Con 50 RPS/instancia y
+     ab generando cientos de RPS, el autoscaler escala rápido (hasta máx 5). Este es
+     el modo correcto para la demo del apdo 15.
+
+C) REGLAS DE ENRUTAMIENTO: por defecto (una regla simple que manda todo al backend).
+
+D) Revisar y finalizar -> Crear. Esperar 5-10 min a que se provisione.
+
+Verificar:
+  Servicios de red -> Balanceo de cargas -> balanceador-ga110: anota la IP del frontend.
+  Abre en navegador: http://<IP_DEL_BALANCEADOR>/  -> debe mostrar la página Apache del servidor.
+  (Si tarda, espera unos minutos a que el health check pase a "Healthy".)
+
+-----------------------------------------------------------------
+6.7 (APDO 13b) — Activar autoescalado y reparación automática en el MIG
+-----------------------------------------------------------------
+Ahora que el backend/LB existe, activa el autoescalado (el enunciado lo pide así).
+
+Consola -> Compute Engine -> Grupos de instancias -> clusterweb-ga110.
+  IMPORTANTE (UI): NO uses solo el botón "Editar" general para cambiar el número fijo.
+  Entra en la pestaña "Autoescalado" (Autoscaling) -> "Editar autoescalador" (o "Configurar autoescalado").
+
+  Autoescalado:
+    Modo: "Activar autoescalado" / ON
+    Número mínimo de instancias: 1
+    Número máximo de instancias: 5
+  Señal de autoescalado:
+    Métrica: "Uso del equilibrio de carga HTTP(S)" (Load balancing utilization)  <-- la que pide el enunciado
+    Objetivo de utilización: 50%  (recomendado para que escale rápido en la demo;
+      80% también vale pero puede tardar más en reaccionar)
+  Periodo de enfriamiento: 60 segundos
+  Retraso de inicialización: 60 segundos
+  -> Guardar.
+
+  Reparación automática (Autohealing) (pestaña/configuración de reparación automática del grupo):
+    Comprobación de estado: webserver-comp-estado-ga110
+    Retraso inicial: 60 s
+  -> Guardar.
+
+Verificación (terminal local, solo lectura; confirma que quedó guardado de verdad):
+  gcloud compute instance-groups managed describe clusterweb-ga110 \
+    --zone=us-central1-a --format='yaml(autoscaler.autoscalingPolicy,status.autoscaler)'
+
+  Debe mostrar: mode: ON, minNumReplicas: 1, maxNumReplicas: 5,
+  loadBalancingUtilization.utilizationTarget: 0.5 y status.autoscaler apuntando al autoscaler.
+  Si sale "null" o no aparece autoscalingPolicy, NO se guardó (revisa que editaste el
+  "autoescalador" y no el tamaño fijo del grupo).
+
+-----------------------------------------------------------------
+6.8 (APDO 14 verificación final) — Acceso por IP del balanceador
+-----------------------------------------------------------------
+Navegador: http://<IP_LB>/  -> OK (200). Refresca varias veces.
+Observa en Compute Engine -> Grupos de instancias -> clusterweb-ga110 la pestaña "Supervisión"/"Monitoring".
+
+-----------------------------------------------------------------
+6.9 (APDO 15) — MV de pruebas de carga y Apache Bench
+-----------------------------------------------------------------
+Consola -> Compute Engine -> Instancias de VM -> Crear instancia.
+  Nombre: prueba-carga-ga110
+  Región/zona: la misma (us-central1-a)
+  Tipo: e2-micro
+  Disco de arranque: "Imágenes personalizadas" -> imagen-servidorweb-ga110, estándar 10 GB
+  Red: default, IP efímera
+  Etiquetas de red: allow-ssh (para entrar)
+  Firewall: nada especial
+
+Entrar por SSH y lanzar carga contra la IP DEL BALANCEADOR (la IP pública del frontend, p. ej. 35.x.x.x):
+  ssh -i ~/.ssh/ga110-ssh-key ga110@<IP_EXTERNA_prueba-carga-ga110>
+  sudo apt update && sudo apt install -y apache2-utils
+
+  # Comprobar que el LB responde antes de cargarlo
+  curl -I http://<IP_DEL_BALANCEADOR>/
+
+  # Evitar "Too many open files" con -c 1000 en e2-micro
+  ulimit -n 4096
+
+  # Lanzar carga SOSTENIDA (una sola tanda de 50k dura ~1 min y puede no bastar)
+  for i in 1 2 3 4 5; do ab -n 50000 -c 1000 http://<IP_DEL_BALANCEADOR>/; done
+
+OJO con la URL: es http://<IP>/  (un solo http://, una sola / final). Si pones
+http://http://IP// verás "Name or service not known" y no se genera tráfico.
+
+Mientras corre (2-5 minutos):
+  - Consola -> Compute Engine -> Grupos de instancias -> clusterweb-ga110 -> pestaña "Supervisión"/"Instancias":
+    verás cómo sube el número de instancias (1 -> 2 -> ... -> 5) por la señal de uso del LB.
+  - Consola -> Servicios de red -> Balanceo de cargas -> balanceador-ga110 -> Supervisión: tráfico/backends.
+
+  Verificación por terminal local (opcional, útil para capturar):
+    watch -n 15 "gcloud compute instance-groups managed list-instances clusterweb-ga110 --zone=us-central1-a --format='table(instance.basename(),status)'"
+    gcloud compute instance-groups managed describe clusterweb-ga110 --zone=us-central1-a --format='value(autoscaler.recommendedSize,targetSize)'
+
+Si NO escala, revisa en este orden:
+  1) El autoscaler está activo (comando de verificación del apartado 6.7; la clave es "autoscaler", no "autoscaling").
+  2) El backend está en modo de balanceo TASA (RPS) con máx. RPS por instancia (p. ej. 50). Si está en UTILIZACIÓN, escala por CPU y ab no lo dispara.
+  3) La carga ha durado suficiente (>2 min sostenidos) y el health check está Healthy.
+  4) La URL del ab era correcta y realmente completó peticiones ("Complete requests" / "Requests per second").
+
+Captura esto para el VÍDEO 4 (muestra fecha/hora y tu cara/escritorio según normas).
+
+*********************************************************
+BLOQUE 4 — LIMPIEZA MANUAL Y VERIFICACIÓN (OBLIGATORIO)
+*********************************************************
+Hazlo en cuanto termines la demo. El balanceador y las IPs estáticas reservadas son lo que más factura si se olvida.
+
+ORDEN DE BORRADO (consola):
+  1) Servicios de red -> Balanceo de cargas -> balanceador-ga110 -> ELIMINAR.
+     (Elimina frontend, backend y regla de reenvío. Confirma.)
+  2) Red de VPC -> Direcciones IP -> borrar ip-lb-ga110 si quedó en estado "RESERVADA" (sin usar).
+     (IP estática reservada sin usar cuesta.)
+  3) Compute Engine -> Comprobaciones de estado -> borrar webserver-comp-estado-ga110 si quedó huérfana.
+  4) Compute Engine -> Grupos de instancias -> clusterweb-ga110 -> ELIMINAR (borra sus instancias).
+  5) Compute Engine -> Plantillas de instancias -> plantilla-servidorweb-ga110 -> ELIMINAR.
+  6) Compute Engine -> Imágenes -> imagen-servidorweb-ga110 -> ELIMINAR.
+  7) Compute Engine -> Instancias de VM -> borrar las que queden (prueba-carga-ga110, mv1..mv5, servidor-ga110, servidorweb si quedó).
+  8) Compute Engine -> Discos -> borrar discos huérfanos (sin "En uso por").
+  9) Red de VPC -> Reglas de firewall -> borrar las creadas para P6 (permitir-ssh-icmp-ga110, admin-ssh-ga110 y las que se generaron en net-ga110 si no las necesitas). NO borrar default-allow-* de la red default.
+  10) Red de VPC -> Redes VPC -> net2-ga110 (borrar subredes/red) y net-ga110. NO borrar default.
+
+Conservar (pedido del alumno en prácticas anteriores): imagen-mikrotik-ga110 y bucket gs://arso-lab-ga110-2-chr.
+
+Verificación final (terminal local, solo lectura):
+  gcloud compute instances list
+  gcloud compute disks list
+  gcloud compute addresses list --filter="status=RESERVED"
+  gcloud compute forwarding-rules list
+  gcloud compute networks list
+  ~/ARSO/Estudio/scripts/inventario.sh
+Debe quedar sin VMs, sin discos huérfanos, sin IPs reservadas sin usar, sin forwarding rules, sin redes personalizadas.
+Revisar Facturación al día siguiente.
+
+*********************************************************
+GUIONES DE VÍDEO (lo que hay que mostrar/decir)
+*********************************************************
+Normas: cara y escritorio visibles, fecha/hora visible, demostración en tiempo real (no capturas), responder preguntas.
+
+VÍDEO 1 (Bloque 1): rutas
+  - Muestra Red de VPC -> Rutas filtrado por default: señala 0.0.0.0/0 -> default-internet-gateway. Explica su función y qué pasaría si se elimina.
+  - Desde servidor-ga110: ip route; ping -c 4 8.8.8.8; sudo traceroute -I 8.8.8.8. Explica primer salto (gateway subred) y que los saltos siguientes son de Google.
+  - Muestra rutas de net-ga110 (auto, ~40 subredes + 0.0.0.0/0) y de net2-ga110 (3 subredes + 0.0.0.0/0). Compara: las 3 tienen ruta 0.0.0.0/0; difieren en nº de rutas de subred (auto=por región, custom=las 3 que creaste).
+  - Firewall: default tiene default-allow-*; net-ga110 las que creaste; net2-ga110 ninguna (por eso creamos reglas). Si eliminas todas las reglas, por defecto en GCP se DENIEGA ingreso y se PERMITE egreso (implicito).
+
+VÍDEO 2 (Bloque 2): conectividad mv1 y reglas por tag
+  - Desde mv1: ping nombre/IP interna/IP externa de mv2 y mv3. Justifica cada resultado (DNS por VPC, sin peering, regla icmp net-ga110 sí, net2 no).
+  - Añade tag allow-defaults a mv3 y repite ping IP externa mv3 -> funciona.
+
+VÍDEO 3 (Bloque 2): alcance de regla y aislamiento
+  - Desde mv3: ping a mv4/mv5 (nombre resuelve, icmp falla). SSH a mv4 falla.
+  - Cambia regla a "Todas las instancias de la red" -> SSH a mv4 y ping a mv5 OK. Explica.
+  - Muestra configuración del apdo 8: desde mv1 ping a mv2 y mv5 OK, a mv3 y mv4 NO. Justifica.
+
+VÍDEO 4 (Bloque 3): web, LB, autoescalado
+  - Muestra https://IP_servidorweb (cert autofirmado) y que Apache funciona.
+  - Muestra imagen, plantilla, MIG, balanceador (frontend/backend/health check).
+  - Accede por http://IP_LB. Lanza ab desde prueba-carga-ga110 y muestra el escalado del MIG.
+
+*********************************************************
+RESPUESTAS CORTAS (para el vídeo) — ANEXO
+*********************************************************
+- 0.0.0.0/0 en default: ruta por defecto a Internet via default-internet-gateway. Sin ella, no hay salida a Internet.
+- Rutas auto (net-ga110): 1 por región + 0.0.0.0/0. Rutas custom (net2-ga110): 1 por subred creada (3) + 0.0.0.0/0. Default: como auto.
+- Si eliminas TODAS las reglas de firewall: en GCP quedan las reglas implícitas (deny ingress, allow egress). No entra nada; sale todo.
+- Coste de redes/subredes/VPC: 0 $. Lo que cuesta es el tráfico (egress inter-región ~0,01 $/GB en US) y los recursos (VMs, LB, IPs estáticas reservadas).
+- DNS interno GCP: resuelve nombres solo dentro de la MISMA VPC. Entre VPCs distintas no resuelve.
+- Ping entre VPCs distintas por IP interna: falla sin peering. Por IP externa: depende de reglas de firewall de la red destino.
+- Autoescalado (apdo 13/15): para que escale con ab hay que emparejar señal y modo de balanceo.
+  Señal "Uso del equilibrio de carga HTTP(S)" + backend en modo TASA (RPS, máx. 50 por instancia, por instancia) => escala por tráfico.
+  Si el backend está en modo UTILIZACIÓN, la señal se interpreta como CPU y la carga web estática puede no dispararlo.
+  Verificación real: gcloud compute instance-groups managed describe clusterweb-ga110 --zone=us-central1-a --format='yaml(autoscaler.autoscalingPolicy)'
+  (la clave es "autoscaler", no "autoscaling").
+
+*********************************************************
+CHECKLIST RÁPIDO DE RECURSOS (nombres ga110)
+*********************************************************
+Redes: default (existente), net-ga110 (auto), net2-ga110 (custom)
+Subredes net2: subnet2-1a-ga110 (192.168.5.0/24 us-east1), subnet2-1b-ga110 (192.168.3.0/24 us-east1), subnet2-2-ga110 (192.168.7.0/24 us-west1)
+MVs bloque1: servidor-ga110 (default, us-central1)
+MVs bloque2: mv1-ga110 (default,us-east1-b), mv2-ga110 (net-ga110,us-east1-b), mv3-ga110 (net2-ga110,subnet2-1a,us-east1-b), mv4-ga110 (net2-ga110,subnet2-1b,us-east1-c), mv5-ga110 (net2-ga110,subnet2-2,us-west1-a)
+Firewall: permitir-ssh-icmp-ga110 (net2, tag allow-defaults), admin-ssh-ga110 (net2, tag admin-ssh)
+Bloque3: servidorweb-ga110, imagen-servidorweb-ga110, plantilla-servidorweb-ga110, clusterweb-ga110, webserver-comp-estado-ga110, balanceador-ga110 (frontend servidorweb-ga110-frontend, backend servidorweb-ga110-backend), ip-lb-ga110, prueba-carga-ga110
+Tags literales: allow-defaults, http-server, https-server
+
+FIN.

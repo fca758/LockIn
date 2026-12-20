@@ -52,7 +52,8 @@ REGLAS DE ORO
   guias_b0x/b04_raid_lvm.txt           B04 — RAID y LVM
   guias_b0x/b05_backup_cuotas.txt      B05 — Backup, cron y cuotas
   guias_b0x/b06_redes_gcp.txt          B06 — Redes GCP
-  guias_b0x/b07_mikrotik.txt           B07 — Mikrotik RouterOS
+  guias_b0x/b07_mikrotik.txt           B07 — Mikrotik RouterOS (guia base original)
+  guias_b0x/b07_desarrollo.txt         B07 — Desarrollo completo CHR 7.24.8, WebFig-first
   guias_b0x/b08_servicios_web.txt      B08 — Servicios web, TLS y proxy
   guias_b0x/b09_docker_swarm.txt       B09 — Docker, Swarm y SSHFS
   guias_b0x/b10_gke.txt                B10 — GKE y volúmenes persistentes

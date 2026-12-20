@@ -1,0 +1,58 @@
+# =====================================================================
+# Práctica 7 ARSO — apartado 9 (webs de ejemplo.com en docker-ga110)
+#
+# Base: el docker-compose.yml del enunciado (central + sucursal + nginx-proxy).
+# Cambios y por qué:
+#   * nginx-proxy pasa al 8080: solo enruta por Host (VIRTUAL_HOST) y su
+#     servidor por defecto devuelve 503 a hosts desconocidos.
+#   * se añade "router" en el 80: enruta por RUTA (/central, /sucursal),
+#     que es lo que exige la demo IP/central e IP/sucursal.
+#
+# Se ejecuta con: sudo docker-compose build && sudo docker-compose up -d
+# (docker-compose = wrapper de docker compose v2; ver cloud-init).
+# =====================================================================
+
+services:
+
+  central:
+    build: ./central
+    environment:
+      VIRTUAL_HOST: central.ejemplo.com
+    restart: always
+    networks: [web]
+
+  sucursal:
+    build: ./sucursal
+    environment:
+      VIRTUAL_HOST: sucursal.ejemplo.com
+    restart: always
+    networks: [web]
+
+  # Enrutado POR NOMBRE (el que pide el enunciado). Expuesto en 8080.
+  nginx-proxy:
+    image: jwilder/nginx-proxy
+    ports:
+      - "8080:80"
+    volumes:
+      - /var/run/docker.sock:/tmp/docker.sock:ro
+    environment:
+      DEFAULT_HOST: central.ejemplo.com
+    restart: always
+    privileged: true
+    depends_on: [central, sucursal]
+    networks: [web]
+
+  # Enrutado POR RUTA, para el acceso desde fuera (IP/central, IP/sucursal).
+  router:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./router.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: always
+    depends_on: [central, sucursal]
+    networks: [web]
+
+networks:
+  web:
+    driver: bridge

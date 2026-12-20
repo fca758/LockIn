@@ -1,0 +1,341 @@
+PRÁCTICA 2 ARSO — DESARROLLO PASO A PASO (DETALLADO, CONSOLA WEB + SSH)
+=====================================================================
+Alumno/sufijo: ga110
+Proyecto GCP: arso-lab-ga110-2 (o el proyecto con facturación)
+Zona: us-central1-a | Región: us-central1
+Cuenta: la del proyecto; compartir con jsanjuan@ual.es como Propietario
+Fecha guía: 2026-12-20
+Fuente: ARSO/Pratica_2_2026-27.pdf
+
+OBJETIVO
+--------
+Instalar un servidor LAMP en una MV Linux, hacer copias de seguridad con snapshots
+e imágenes, administrar un disco persistente (montaje, redimensionado), montar RAID 10
+sobre los datos importantes y automatizar la recuperación desde el equipo local con
+gcloud y un script.
+
+REGLA DE ORO
+------------
+- Consola web para MVs, discos, snapshots, imágenes, IAM y firewall.
+- SSH / terminal local solo para lo que ocurre DENTRO de la MV (LAMP, montajes, RAID).
+- Sustituir "login" por "ga110" en todos los nombres.
+- Apagar la MV cuando no se use; borrar todo al terminar. Los discos facturan apagados.
+- NINGún dato secreto en el repo: el JSON de credenciales se guarda en local y se borra.
+
+NOMBRES (login = ga110)
+-----------------------
+  MV:           servidor-ga110  (y servidor2-ga110 para el apartado 13)
+  snapshot:     inst-servidor-ga110
+  imágenes:     imagen-servidor-ga110 (desde snapshot), imagen2-servidor-ga110 (desde disco)
+  disco:        volumen-ga110 (20 GB -> 40 GB)
+  montaje:      /mnt/disks/mnt_dir
+  RAID 10:      vol1-ga110 .. vol4-ga110 -> /var/www/html
+  usuario:      usuario-ga110 (admin por contraseña)
+  cuenta de servicio: ga110-cli-sa  + clave ga110-cli-key.json (LOCAL, no subir al repo)
+
+POR QUÉ ESTA PRÁCTICA "FUNCIONA" (idea clave para argumentar)
+-------------------------------------------------------------
+- LAMP = cuatro piezas: Linux (SO), Apache (sirve HTTP), MariaDB (guarda datos), PHP
+  (genera la página). La página phpinfo.php confirma que Apache y PHP hablan entre sí.
+- Snapshot = copia incremental del DISCO en una zona; barata y rápida, pero no es una
+  imagen: no arranca una MV directamente y no se puede usar en otro proyecto sin permisos.
+- Imagen = plantilla de MV; puede crearse desde snapshot o directamente desde el disco
+  de una MV; ocupa más, pero permite levantar MVs idénticas (y compartirlas con IAM).
+- Un disco GCP es un dispositivo de bloque: formatear y montar es igual que en cualquier
+  Linux, pero para que el montaje sobreviva al reinicio hay que usar su UUID en /etc/fstab.
+- GCP solo permite CRECER los discos; nunca reducirlos. Y un disco no puede estar adjunto
+  a dos MVs a la vez en lectura/escritura (por eso el script del apdo 13 desasocia primero).
+
+*********************************************************
+BLOQUE 0 — PREPARACIÓN
+*********************************************************
+
+0.1 PROYECTO Y PROFESOR
+  IAM -> Conceder acceso -> jsanjuan@ual.es, rol Propietario (Owner).
+  Facturación -> comprobar cuenta vinculada (sin facturación, GCP responde 403).
+
+0.2 FIREWALL MÍNIMO (consola)
+  Red de VPC -> Firewall -> Crear regla:
+    Nombre: allow-ssh-ga110     | Red: default | Entrada | Permitir | TCP 22
+      Destino: etiqueta linux-ssh | Origen: TU_IP/32 (o 0.0.0.0/0 en el lab)
+    Nombre: allow-http-ga110    | Red: default | Entrada | Permitir | TCP 80
+      Destino: etiqueta http-server | Origen: 0.0.0.0/0
+  Equivalente:
+    gcloud compute firewall-rules create allow-ssh-ga110 --network=default \
+      --direction=INGRESS --action=ALLOW --rules=tcp:22 \
+      --source-ranges=0.0.0.0/0 --target-tags=linux-ssh
+    gcloud compute firewall-rules create allow-http-ga110 --network=default \
+      --direction=INGRESS --action=ALLOW --rules=tcp:80 \
+      --source-ranges=0.0.0.0/0 --target-tags=http-server
+
+0.3 LIMPIEZA PREVIA
+  Borrar MVs/discos/IPs/snapshots/imágenes viejos. NO tocar red default ni default-*.
+
+*********************************************************
+BLOQUE 1 — MV DEBIAN Y ENTORNO LAMP (apdos 1-3)
+*********************************************************
+
+1.1 CREAR servidor-ga110 (consola)
+  Compute Engine -> Instancias -> Crear:
+    Nombre: servidor-ga110
+    Región/Zona: us-central1 / us-central1-a
+    Tipo: e2-micro (la más económica; si no hay capacidad en la zona, prueba otra zona)
+    Imagen: Debian GNU/Linux 12 (bookworm)
+    Disco de arranque: 10 GB, estándar
+    IP externa: efímera (suficiente; NO reservar para ahorrar)
+    Etiquetas: linux-ssh, http-server
+    Metadatos > Claves SSH: ubuntu:ssh-rsa ... (la generamos en local con
+      ssh-keygen -t rsa -b 4096 -f usuario-ubuntu-ga110.pem -N "")
+  -> Crear.
+
+1.2 CONEXIÓN SSH Y USUARIO ADMINISTRADOR POR CONTRASEÑA
+  Desde local:
+    ssh -i usuario-ubuntu-ga110.pem ubuntu@<IP_EXTERNA>
+  Dentro de la MV:
+    sudo adduser usuario-ga110          # contraseña segura; datos con Enter
+    sudo usermod -aG sudo usuario-ga110
+    sudo passwd ubuntu                  # para cumplir "acceso por contraseña segura"
+    echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/00-password-auth.conf
+    sudo systemctl restart ssh
+  Probar desde local con contraseña:
+    ssh usuario-ga110@<IP_EXTERNA>      # o ubuntu@<IP_EXTERNA>
+
+1.3 INSTALAR LAMP (SSH)
+  sudo apt update && sudo apt upgrade -y
+  sudo DEBIAN_FRONTEND=noninteractive apt install -y \
+    apache2 mariadb-server php php-mysql libapache2-mod-php
+  sudo systemctl enable --now apache2 mariadb
+  echo '<?php phpinfo(); ?>' | sudo tee /var/www/html/phpinfo.php
+  echo '<h1>servidor-ga110 OK</h1>' | sudo tee /var/www/html/index.html
+
+  QUÉ HACE CADA PIEZA (para el vídeo):
+  - Apache: servidor HTTP; escucha en el 80 y entrega los ficheros de /var/www/html.
+  - MariaDB: gestor de bases de datos; guarda los datos del sitio.
+  - PHP: interpreta phpinfo.php en el servidor y devuelve HTML al navegador.
+  - libapache2-mod-php: es el puente entre Apache y PHP; sin él Apache descargaría
+    el código fuente del .php en vez de ejecutarlo.
+
+1.4 VERIFICACIÓN
+  Navegador:
+    http://<IP_EXTERNA>/            -> "servidor-ga110 OK"
+    http://<IP_EXTERNA>/phpinfo.php -> tabla amarilla de phpinfo()
+  Si no carga: comprobar tag http-server y regla allow-http-ga110 en consola.
+  Comando de coste (lo pide el enunciado):
+    gcloud compute instances describe servidor-ga110 --zone=us-central1-a \
+      --format='value(machineType,scheduling.provisioningModel)'
+  Una e2-micro apagada no factura cómputo; el disco de 10 GB sigue facturando ~0,04 $/mes.
+  Para abaratar: parar la MV fuera de la demo y borrar discos/snapshots al terminar.
+
+*********************************************************
+BLOQUE 2 — SNAPSHOTS E IMÁGENES (apdos 4-6)
+*********************************************************
+
+2.1 SNAPSHOT inst-servidor-ga110 (consola)
+  Compute Engine -> Discos -> disco de arranque de servidor-ga110 -> Crear instantánea:
+    Nombre: inst-servidor-ga110 | Zona: us-central1-a
+  Equivalente:
+    gcloud compute snapshots create inst-servidor-ga110 \
+      --source-disk=servidor-ga110 --source-disk-zone=us-central1-a
+
+2.2 IMAGEN imagen-servidor-ga110 DESDE EL SNAPSHOT
+  Compute Engine -> Imágenes -> Crear imagen:
+    Nombre: imagen-servidor-ga110 | Origen: instantánea -> inst-servidor-ga110
+  Equivalente:
+    gcloud compute images create imagen-servidor-ga110 \
+      --source-snapshot=inst-servidor-ga110
+
+2.3 IMAGEN imagen2-servidor-ga110 DIRECTA DESDE LA MV
+  Compute Engine -> Instancias -> servidor-ga110 -> Crear imagen:
+    Nombre: imagen2-servidor-ga110
+  (Conviene parar la MV antes para que el disco esté consistente.)
+  Equivalente:
+    gcloud compute instances stop servidor-ga110 --zone=us-central1-a
+    gcloud compute images create imagen2-servidor-ga110 \
+      --source-instance=servidor-ga110 --source-instance-zone=us-central1-a
+
+2.4 DIFERENCIAS A COMENTAR EN EL VÍDEO
+  - inst-servidor-ga110 (snapshot): copia incremental del disco; más barata y rápida;
+    solo sirve en la misma zona/región; para usarla hay que crear un disco o una imagen.
+  - imagen-servidor-ga110: plantilla creada desde el snapshot; sirve para levantar MVs
+    idénticas; puede compartirse con otro proyecto mediante IAM (roles/compute.imageUser).
+  - imagen2-servidor-ga110: imagen directa del disco de la MV; mismo resultado final,
+    sin el paso intermedio del snapshot; ocupa un espacio similar a la imagen anterior.
+  Escenarios: snapshot para "punto de restauración rápido antes de un cambio";
+  imagen para "clonar el servidor LAMP a varias MVs o pasarlo a otro proyecto".
+
+*********************************************************
+BLOQUE 3 — DISCO PERSISTENTE (apdos 7-10)
+*********************************************************
+
+3.1 CREAR Y ADJUNTAR volumen-ga110 (20 GB)
+  Compute Engine -> Discos -> Crear disco:
+    Nombre: volumen-ga110 | Estándar | 20 GB | us-central1-a
+  Editar servidor-ga110 -> Discos adicionales -> Adjuntar disco existente -> volumen-ga110.
+  Equivalente:
+    gcloud compute disks create volumen-ga110 --size=20 --type=pd-standard --zone=us-central1-a
+    gcloud compute instances attach-disk servidor-ga110 --disk=volumen-ga110 --zone=us-central1-a
+
+3.2 FORMATEAR Y MONTAR EN /mnt/disks/mnt_dir
+  Dentro de la MV:
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT     # el nuevo disco suele ser /dev/sdb
+    sudo mkfs.ext4 -F /dev/sdb
+    sudo mkdir -p /mnt/disks/mnt_dir
+    UUID=$(sudo blkid -s UUID -o value /dev/sdb)
+    echo "UUID=$UUID /mnt/disks/mnt_dir ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+    sudo mount -a
+    sudo chown -R ubuntu:ubuntu /mnt/disks/mnt_dir
+  Verificar:
+    findmnt /mnt/disks/mnt_dir
+    df -h /mnt/disks/mnt_dir
+    grep mnt_dir /etc/fstab
+  POR QUÉ por UUID: el nombre /dev/sdb puede cambiar si se desasocia y se vuelve a
+  adjuntar; el UUID viaja con el sistema de ficheros y el montaje no se rompe.
+
+3.3 PRUEBA DE PERSISTENCIA (lo pide el enunciado)
+    echo "prueba ga110 $(date)" | sudo tee /mnt/disks/mnt_dir/prueba.txt
+    sudo reboot
+  Tras volver a entrar:
+    cat /mnt/disks/mnt_dir/prueba.txt
+  El fichero sigue porque está en el DISCO PERSISTENTE, y /etc/fstab lo vuelve a montar.
+
+3.4 REDIMENSIONAR A 40 GB
+  Consola -> Discos -> volumen-ga110 -> Editar -> Tamaño: 40 GB -> Guardar.
+  Equivalente:
+    gcloud compute disks resize volumen-ga110 --size=40 --zone=us-central1-a --quiet
+  Dentro de la MV, comprobar:
+    lsblk            # ya muestra 40G (el dispositivo crece)
+    df -h /mnt/disks/mnt_dir   # SIGUE mostrando 20G: el sistema de ficheros no ha crecido
+  Para que coincidan hay que crecer el filesystem:
+    sudo resize2fs /dev/sdb        # si el disco no tiene partición (lo recomendable aquí)
+  Si lo hubieras particionado: sudo growpart /dev/sdb 1 && sudo resize2fs /dev/sdb1
+  (instala cloud-guest-utils si growpart no existe).
+
+  RESPUESTAS A LAS PREGUNTAS DEL PDF:
+  - "¿Sin reiniciar coinciden df y lsblk?" No. lsblk ve el disco de 40 GB en cuanto
+    se hace el resize en la nube; df ve el sistema de ficheros, que sigue en 20 GB
+    hasta que se ejecuta resize2fs. Tras reiniciar tampoco cambia df: el kernel
+    redescubre el tamaño del dispositivo, pero no redimensiona ext4 por su cuenta.
+  - "¿Se podría redimensionar a 10 GB?" No. GCP solo permite CRECER discos; reducir
+    implicaría recortar datos y la plataforma no lo ofrece. Para "bajar" habría que
+    crear un disco nuevo de 10 GB y copiar solo lo que quepa.
+  - "¿Coste diario?" pd-standard ≈ 0,04 $/GB-mes -> 20 GB ≈ 0,8 $/mes (~0,027 $/día),
+    40 GB ≈ 1,6 $/mes (~0,053 $/día). La configuración más barata es pd-standard
+    (o pd-balanced solo si necesitas más rendimiento) y borrar el disco cuando no se use.
+
+*********************************************************
+BLOQUE 4 — RAID 10 SOBRE LOS DATOS LAMP (apdo 11)
+*********************************************************
+
+4.1 POR QUÉ HACEN FALTA 4 DISCOS (argumento importante)
+  RAID 10 = mirror + stripe; necesita MÍNIMO 4 dispositivos y aprovecha la mitad
+  del espacio. Un único volumen-ga110 NO puede formar un RAID 10. Por eso creamos
+  4 discos de 10 GB: vol1-ga110, vol2-ga110, vol3-ga110, vol4-ga110.
+
+4.2 CREAR Y ADJUNTAR LOS 4 DISCOS (consola)
+  Repetir 4 veces "Crear disco" (10 GB, estándar, us-central1-a) y adjuntarlos a
+  servidor-ga110. Quedan como /dev/sdb, /dev/sdc, /dev/sdd, /dev/sde.
+    for d in b c d e; do sudo mkfs.ext4 -F /dev/sd$d; done    # o mejor: no formatear, usar mdadm sobre los crudos
+
+4.3 CREAR EL ARRAY
+  sudo apt update && sudo apt install -y mdadm
+  sudo mdadm --create /dev/md0 --level=10 --raid-devices=4 \
+       /dev/sdb /dev/sdc /dev/sdd /dev/sde
+  sudo mkfs.ext4 -F /dev/md0
+  sudo mkdir -p /var/www/html
+  # Montar el RAID sobre los datos importantes de LAMP:
+  sudo mount /dev/md0 /var/www/html
+  echo 'UUID='$(sudo blkid -s UUID -o value /dev/md0)' /var/www/html ext4 defaults,nofail 0 2' \
+    | sudo tee -a /etc/fstab
+  sudo mdadm --detail --scan | sudo tee -a /etc/mdadm/mdadm.conf
+  sudo update-initramfs -u
+  sudo cp /var/www/html/index.html /var/www/html/index.html.bak 2>/dev/null || true
+  echo '<h1>servidor-ga110 OK (RAID10)</h1>' | sudo tee /var/www/html/index.html
+  echo '<?php phpinfo(); ?>' | sudo tee /var/www/html/phpinfo.php
+
+4.4 DEMOSTRACIÓN DE RECUPERACIÓN (lo que pide el vídeo)
+  - cat /proc/mdstat -> muestra el RAID 10 con 4 dispositivos activos.
+  - Si falla un disco: sudo mdadm /dev/md0 --fail /dev/sdb --remove /dev/sdb
+    (el array sigue funcionando: eso es la redundancia).
+  - "Si falla la MV": desasocia los 4 discos y adjúntalos a una MV nueva creada desde
+    imagen2-servidor-ga110; monta /dev/md0 en /var/www/html y el servicio sigue,
+    porque los datos están en los discos, no en el disco de arranque.
+  - mdadm --detail /dev/md0 para mostrar el estado antes/después.
+
+*********************************************************
+BLOQUE 5 — IAM, CLI Y SCRIPT DE RESTABLECIMIENTO (apdos 12-13)
+*********************************************************
+
+5.1 CUENTA DE SERVICIO Y CLAVE (consola)
+  IAM y administración -> Cuentas de servicio -> Crear cuenta:
+    Nombre: ga110-cli-sa
+    Rol: Compute Admin (roles/compute.instanceAdmin.v1)
+  -> Crear clave JSON -> se descarga ga110-cli-key.json a tu EQUIPO LOCAL.
+  NO subir ese JSON al repo (es una credencial). Bórralo al terminar.
+
+5.2 INSTALAR gcloud EN LOCAL
+  Cloud Shell ya lo trae. En tu portátil: instalar Google Cloud CLI e iniciar:
+    gcloud auth activate-service-account --key-file=ga110-cli-key.json
+    gcloud config set project arso-lab-ga110-2
+
+5.3 SCRIPT restablecer-ga110.sh (en tu local)
+  Guarda este guion en un fichero .sh y ejecútalo con "bash restablecer-ga110.sh -y":
+
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PROJECT="arso-lab-ga110-2"
+    ZONE="us-central1-a"
+    DISK="volumen-ga110"
+    OLD="servidor-ga110"
+    NEW="servidor2-ga110"
+    IMG="imagen2-servidor-ga110"
+
+    echo "Proyecto: $PROJECT | Zona: $ZONE"
+    # 1) Si el disco sigue adjunto, lo desasociamos (operación idempotente).
+    if gcloud compute instances describe "$OLD" --zone="$ZONE" --project="$PROJECT" \
+         --format='value(disks.name)' 2>/dev/null | grep -qx "$DISK"; then
+      gcloud compute instances detach-disk "$OLD" --disk="$DISK" --zone="$ZONE" --project="$PROJECT"
+    else
+      echo "El disco ya no estaba adjunto a $OLD: continuamos (error controlado)."
+    fi
+    # 2) Crear la MV nueva desde la imagen actualizada.
+    if ! gcloud compute instances describe "$NEW" --zone="$ZONE" --project="$PROJECT" >/dev/null 2>&1; then
+      gcloud compute instances create "$NEW" --zone="$ZONE" --project="$PROJECT" \
+        --machine-type=e2-micro --image="$IMG" --tags=linux-ssh,http-server \
+        --network=default
+    else
+      echo "$NEW ya existe: no lo creamos dos veces (error controlado)."
+    fi
+    # 3) Adjuntar el disco y verificar.
+    gcloud compute instances attach-disk "$NEW" --disk="$DISK" --zone="$ZONE" --project="$PROJECT"
+    gcloud compute instances describe "$NEW" --zone="$ZONE" --project="$PROJECT" \
+      --format='table(name,status,disks.name)'
+
+  EJECUCIÓN Y ERROR CONTROLADO:
+    bash restablecer-ga110.sh            # primera vez: funciona
+    bash restablecer-ga110.sh            # segunda vez: imprime los avisos y no rompe nada
+  Explica en el vídeo: el script comprueba el estado ANTES de actuar (idempotente),
+  por eso la segunda ejecución no falla. Mejora posible: añadir un "trap" para
+  desasociar el disco si la creación de la MV falla a medias.
+
+5.4 VOLVER AL ESTADO ANTERIOR (lo advierte la nota del PDF)
+  gcloud compute instances detach-disk servidor2-ga110 --disk=volumen-ga110 --zone=us-central1-a
+  gcloud compute instances delete servidor2-ga110 --zone=us-central1-a --delete-disks=all --quiet
+  gcloud compute instances attach-disk servidor-ga110 --disk=volumen-ga110 --zone=us-central1-a
+
+*********************************************************
+LIMPIEZA OBLIGATORIA
+*********************************************************
+
+  gcloud compute instances delete servidor-ga110 --zone=us-central1-a --delete-disks=all --quiet
+  gcloud compute instances delete servidor2-ga110 --zone=us-central1-a --delete-disks=all --quiet 2>/dev/null || true
+  for d in volumen-ga110 vol1-ga110 vol2-ga110 vol3-ga110 vol4-ga110; do
+    gcloud compute disks delete "$d" --zone=us-central1-a --quiet 2>/dev/null || true
+  done
+  gcloud compute snapshots delete inst-servidor-ga110 --quiet
+  gcloud compute images delete imagen-servidor-ga110 --quiet
+  gcloud compute images delete imagen2-servidor-ga110 --quiet
+  gcloud compute firewall-rules delete allow-ssh-ga110 --quiet
+  gcloud compute firewall-rules delete allow-http-ga110 --quiet
+  gcloud iam service-accounts delete ga110-cli-sa@arso-lab-ga110-2.iam.gserviceaccount.com --quiet
+  rm -f ga110-cli-key.json             # credencial local: borrarla SIN excepciones
+  # NO borrar red default ni reglas default-*.

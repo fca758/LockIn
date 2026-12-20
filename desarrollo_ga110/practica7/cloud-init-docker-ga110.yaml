@@ -1,0 +1,101 @@
+#cloud-config
+# =====================================================================
+# Práctica 7 ARSO — configuración de la MV "docker-ga110"
+#
+# Se pasa como metadato "user-data" al crear la instancia:
+#   gcloud compute instances create docker-ga110 ... \
+#     --metadata-from-file=user-data=cloud-init-docker-ga110.yaml
+#
+# cloud-init se ejecuta UNA sola vez (primer arranque). No es un
+# startup-script: un startup-script se ejecutaría en cada arranque y
+# repetiría el apt upgrade (tiempo y CPU pagados en una e2-micro).
+#
+# Toda la instalación va en "runcmd", en orden y esperando los locks de
+# apt: así no se solapa con unattended-upgrades ni deja dpkg a medias.
+# =====================================================================
+
+hostname: docker-ga110
+preserve_hostname: false
+manage_etc_hosts: true
+
+# ---------------------------------------------------------------------
+# En GCP NO existe el usuario "ubuntu" por defecto: los usuarios salen
+# de los metadatos ssh-keys. Se crea aquí con sudo sin contraseña para
+# cumplir "el usuario ubuntu es el único administrador de la MV".
+# ---------------------------------------------------------------------
+users:
+  - name: ubuntu
+    gecos: "Ubuntu (administrador unico)"
+    primary_group: ubuntu
+    groups: [adm, sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: false
+    plain_text_passwd: ArsoP7.2026
+
+ssh_pwauth: true
+disable_root: true
+
+write_files:
+  # -------------------------------------------------------------------
+  # sshd usa el PRIMER valor que encuentra. 50-cloud-init.conf pone
+  # "PasswordAuthentication no", así que nuestro override tiene que
+  # llamarse 00-... para ir ANTES en el Include.
+  # -------------------------------------------------------------------
+  - path: /etc/ssh/sshd_config.d/00-password-auth.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      PasswordAuthentication yes
+      KbdInteractiveAuthentication no
+      UsePAM yes
+
+  # -------------------------------------------------------------------
+  # Ubuntu 24.04 solo trae el plugin "docker compose"; el enunciado usa
+  # "docker-compose". Este wrapper mantiene el comando del enunciado.
+  # -------------------------------------------------------------------
+  - path: /usr/local/bin/docker-compose
+    permissions: "0755"
+    owner: root:root
+    content: |
+      #!/bin/sh
+      exec docker compose "$@"
+
+runcmd:
+  # --- 0) no pisar a unattended-upgrades: esperar a que apt esté libre ---
+  - [ sh, -c, "for i in $(seq 1 60); do fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock >/dev/null 2>&1 || break; sleep 5; done" ]
+
+  # --- 1) reparar dpkg si un arranque anterior lo dejó a medias ---------
+  - [ sh, -c, "dpkg --configure -a || true" ]
+  - [ sh, -c, "DEBIAN_FRONTEND=noninteractive apt-get -y -f install || true" ]
+
+  # --- 2) actualizar el sistema (apartado 1), sin preguntas -------------
+  - [ sh, -c, "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -y" ]
+  - [ sh, -c, "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade" ]
+
+  # --- 3) paquetes: Docker + herramientas de la demo --------------------
+  - [ sh, -c, "dpkg --configure -a || true; DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y docker.io fuse3 curl jq lynx unzip ca-certificates gnupg docker-compose-v2 || DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io fuse3 curl jq lynx unzip ca-certificates gnupg docker-compose" ]
+
+  # --- 4) ubuntu puede usar Docker sin sudo -----------------------------
+  - [ sh, -c, "usermod -aG docker ubuntu" ]
+  - [ systemctl, enable, --now, docker ]
+
+  # --- 5) sshd relee el override de contraseña --------------------------
+  - [ systemctl, restart, ssh ]
+
+  # --- 6) 2 GB de swap: el bloque 5 mete Tomcat + WordPress + MariaDB en 1 GB de RAM
+  - [ sh, -c, "if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048; chmod 600 /swapfile; mkswap /swapfile; swapon /swapfile; echo '/swapfile none swap sw 0 0' >> /etc/fstab; fi" ]
+
+  # --- 7) Terraform (repositorio oficial de HashiCorp) ------------------
+  - [ sh, -c, "install -m 0755 -d /etc/apt/keyrings" ]
+  - [ sh, -c, "curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /etc/apt/keyrings/hashicorp.gpg" ]
+  - [ sh, -c, "echo \"deb [signed-by=/etc/apt/keyrings/hashicorp.gpg] https://apt.releases.hashicorp.com $(. /etc/os-release && echo $VERSION_CODENAME) main\" > /etc/apt/sources.list.d/hashicorp.list" ]
+  - [ sh, -c, "DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y terraform" ]
+
+  # --- 8) limpieza (una e2-micro tiene poco disco) ----------------------
+  - [ sh, -c, "apt-get -y autoremove && apt-get -y clean" ]
+
+  # --- 9) deja el estado de cloud-init en un log fácil de mirar ---------
+  - [ sh, -c, "cloud-init status --long > /var/log/p7-cloud-init-status.log 2>&1 || true" ]
+
+final_message: "Practica 7 ARSO: docker-ga110 lista (Docker, docker-compose, Terraform y swap)."

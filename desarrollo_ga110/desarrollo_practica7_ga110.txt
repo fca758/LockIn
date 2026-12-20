@@ -1,0 +1,898 @@
+PRÁCTICA 7 ARSO — DESARROLLO PASO A PASO (DETALLADO, CONSOLA WEB + SSH)
+=====================================================
+Alumno/sufijo: ga110
+Proyecto GCP REAL usado: arso-lab-ga110-2  (el de la guía, stunning-hull-435611-a1, NO tiene billing y da 403)
+Cuenta: ga110@inlumine.ual.es           (en tu entorno local también has usado gauteri0304@gmail.com; usa la del proyecto)
+Región/zona: us-central1 / us-central1-a (TODO en la misma zona)
+Fecha guía: 2026-12-20
+Fuente: ARSO/Pratica_7_2026-27.pdf + ARSO/Practica_7/Guia_Practica_7_ARSO.md + scripts del directorio Practica_7/
+
+OBJETIVO
+--------
+Montar en GCP un entorno de almacenamiento compartido con contenedores:
+- 1 MV principal (docker-ga110) con Docker + Docker Compose instalada por cloud-init.
+- 1 volumen de disco (voldocker-ga110, 10 GB) montado permanentemente en /home/ubuntu/ga110.
+- 4 MVs de clúster (nodo1..nodo4-ga110) desplegadas con Terraform.
+- Un volumen Docker SSHFS (sshvolumen-ga110) que monta por SSH el directorio compartido de docker-ga110.
+- Un contenedor Nginx (app-nodo1-ga110) y un servicio Swarm (app-cluster-ga110, 5 réplicas) sirviendo la misma web del volumen compartido.
+- Dos webs por subdominio (central/sucursal) con docker-compose + nginx-proxy (apartado 9).
+- El mismo esquema en Swarm con Tomcat (central) y WordPress+sucursal MariaDB (apartado 10).
+
+REGLA DE ORO
+------------
+- Consola web para crear/red/firewall/discos; terminal SSH para configurar dentro de las MVs.
+  (gcloud local solo para comprobar/listar o para parar/arrancar; no uses Cloud Shell como entrega.)
+- Sustituir "login" por "ga110" en TODOS los nombres. Tags de red literales cuando aplique.
+- Recursos mínimos: e2-micro, disco estándar 10 GB, IPs EFÍMERAS, misma zona us-central1-a.
+- NO crear: snapshots, imágenes extra, plantillas, balanceadores, Cloud NAT, IPs reservadas.
+- Orden que importa:
+  * El volumen de disco se asocia y monta ANTES de copiar ficheros en /home/ubuntu/ga110.
+  * docker-ga110 debe estar ENCENDIDA para que SSHFS funcione (los nodos montan por SSH contra ella).
+  * Los nodos se crean (Terraform) antes de instalar el plugin SSHFS.
+  * Libera el puerto 80 antes de publicar un contenedor/servicio que lo use.
+  * Apartado 10 (stack Swarm) conviene publicarlo en 8081 si app-cluster-ga110 ya usa 8080.
+- Pausa entre sesiones: DETENER instancias (no destruir) a partir del bloque 3, para conservar
+  plugin SSHFS, volumen Docker, Swarm y servicios. Al detener cambian las IPs EXTERNAS; la IP interna NO.
+
+POR QUÉ ESTA PRÁCTICA "FUNCIONA" (idea clave para argumentar)
+-------------------------------------------------------------
+El almacenamiento compartido NO es un NAS ni un disco GCP multi-attach. Es esto:
+  docker-ga110 exporta por SSH el directorio /home/ubuntu/ga110 (que está sobre el disco voldocker-ga110).
+  Cada nodo instala el plugin vieux/sshfs y crea un volumen Docker (sshvolumen-ga110) que monta
+  ubuntu@IP_INTERNA_DOCKER:/home/ubuntu/ga110 usando una clave SSH del nodo autorizada en docker-ga110.
+  Cualquier contenedor que monte sshvolumen-ga110:/ruta ve el MISMO contenido en tiempo real.
+Por eso la web se "comparte": el index.html está en el volumen y Nginx lo sirve desde ahí.
+
+*********************************************************
+BLOQUE 0 — PREPARACIÓN (0 €)
+*********************************************************
+
+0.1 CUENTAS Y PROYECTO
+  - Consola: https://console.cloud.google.com/ -> proyecto stunning-hull-435611-a1.
+  - (Terminal local, opcional, solo lectura/autenticación):
+      gcloud auth login
+      gcloud config set project stunning-hull-435611-a1
+      gcloud config set compute/region us-central1
+      gcloud config set compute/zone us-central1-a
+
+0.2 FACTURACIÓN / PRESUPUESTO
+  ☰ -> Facturación -> crédito disponible.
+  ☰ -> Facturación -> Presupuestos y alertas -> Crear: "presupuesto-arso-p7", 1 € (50/90/100%). (opcional 5 €).
+  (El presupuesto avisa, no corta el gasto.)
+
+0.3 COMPARTIR PROYECTO CON EL PROFESOR
+  ☰ -> IAM y administración -> IAM -> Conceder acceso:
+    Principal: jsanjuan@ual.es   Rol: Propietario.
+
+0.4 CUOTAS (5 MVs en la misma zona)
+  IAM y administración -> Cuotas: comprobar CPUs / IPs en us-central1.
+  Necesitas margen para 5 e2-micro. Si el Free Trial no permite aumento y falta cuota:
+  usa node_count=3 (4 MVs total) y justifícalo.
+
+0.5 LIMPIEZA DE RESTOS (no borrar "default" ni default-allow-ssh)
+  Revisar y borrar recursos viejos: instancias, grupos, plantillas, discos sueltos, imágenes,
+  snapshots, IPs estáticas reservadas, reglas propias, redes personalizadas, balanceadores, NAT.
+  Los discos sueltos facturan aunque no haya MV.
+
+0.6 FIREWALL (apdo 1 exige "exclusivamente el puerto SSH")
+  Red de VPC -> Firewall:
+    - Mantener default-allow-ssh (tcp:22), que en este proyecto exige tag "allow-ssh".
+      docker-ga110 lleva allow-ssh; los nodos llevan "ssh-ga110" y usan la regla allow-ssh-ga110 que creamos.
+    - Mantener default-allow-internal (tráfico interno VPC: necesario para Swarm/SSHFS por IP interna).
+    - Mantener default-allow-icmp (útil para diagnóstico; no es puerto de servicio).
+    - ELIMINAR default-allow-rdp (tcp:3389) para cumplir "solo SSH".
+  Nota: si restringes SSH solo a tu IP pública, crea también una regla tcp:22 desde 10.128.0.0/9
+  para que los nodos puedan hacer SSHFS hacia docker-ga110 por IP interna.
+  NO abras el 80 todavía: se abre en Bloque 3 con regla allow-web-ga110 (tag web-ga110) para justificarlo.
+
+0.7 GOTCHAS REALES ENCONTRADAS (para no repetirlos)
+  - Etiquetas de red: en arso-lab-ga110-2, default-allow-ssh NO es global, exige tag "allow-ssh".
+    Si la VM no tiene tag, ssh da "Connection timed out" (no es fallo de usuario/contraseña).
+    Los nodos creados por Terraform llevan "ssh-ga110" y se les creó la regla allow-ssh-ga110 (tcp:22).
+  - cloud-init pegado en metadatos: si se rompe una línea, apt deja /etc/apt/sources.list.d/hashicorp.list
+    mal escrito ("Malformed entry 1 ... (Component)") y "terraform" no se encuentra. Reparación:
+      sudo rm -f /etc/apt/sources.list.d/hashicorp.list /etc/apt/keyrings/hashicorp.gpg
+      wget -O- https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp.gpg
+      echo "deb [signed-by=/usr/share/keyrings/hashicorp.gpg] https://apt.releases.hashicorp.com noble main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+      sudo apt-get update && sudo apt-get install -y terraform
+  - Docker Compose: "docker: unknown command: docker compose" => instalar el plugin:
+      sudo apt-get update && sudo apt-get install -y docker-compose-v2
+    (el wrapper /usr/local/bin/docker-compose llama a "docker compose", por eso fallan los dos).
+  - terraform apply con "Request had insufficient authentication scopes / ACCESS_TOKEN_SCOPE_INSUFFICIENT":
+    no es IAM (la cuenta de servicio ya es Editor), son los SCOPES de la VM. Con la VM PARADA:
+    Editar > Cuenta de servicio > Ámbitos de acceso > "Permitir acceso total a todas las API" (cloud-platform) > Guardar > Arrancar.
+    Verificar dentro: curl -s -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/scopes
+  - "Saved plan is stale": tras cambiar scopes o un apply fallido, regenera: terraform plan -out=tfplan && terraform apply tfplan
+  - "This API method requires billing to be enabled ... stunning-hull-435611-a1": terraform.tfvars tenía el
+    proyecto de la guía. Debe decir project_id = "arso-lab-ga110-2" (el que tiene facturación).
+  - PasswordAuthentication: si creas un usuario extra (alumno2) y te pide contraseña, asígnasela con "sudo passwd alumno2".
+
+*********************************************************
+BLOQUE 1 — docker-ga110 + cloud-init + volumen (apdos 1-3)
+*********************************************************
+
+1.1 PREPARAR cloud-init (local)
+  Usa el fichero del repo: ARSO/Practica_7/cloud-init-docker-ga110.yaml
+  (o cópialo a ~/ARSO/Practica_7/cloud-init-docker-ga110.yaml).
+
+  Qué hace (y por qué cumple el enunciado):
+  - Crea usuario "ubuntu" con sudo NOPASSWD (único admin) y contraseña (ArsoP7.2026; cámbiala si quieres).
+  - Habilita PasswordAuthentication en sshd (con override 00-... para ganar a 50-cloud-init.conf).
+  - Espera locks de apt / repara dpkg (evita fallo por unattended-upgrades en el primer arranque).
+  - apt update + upgrade (apdo 1).
+  - Instala docker.io y docker-compose-plugin (+ wrapper /usr/local/bin/docker-compose) (apdo 1).
+  - Añade ubuntu al grupo docker y habilita docker (apdo 1).
+  - Instala terraform, jq, curl, lynx, fuse3 (necesarios después).
+  - Crea 2 GB de swap (evita OOM con Tomcat+WordPress en e2-micro).
+  - Ejecuta UNA vez (cloud-init, no startup-script).
+
+1.2 CREAR LA MV docker-ga110 (consola) — apdo 1
+  Compute Engine -> Instancias de VM -> Crear instancia:
+    Nombre: docker-ga110
+    Región/zona: us-central1 / us-central1-a
+    Tipo de máquina: E2 -> e2-micro
+    Disco de arranque: Cambiar -> Ubuntu 24.04 LTS, Disco persistente ESTÁNDAR, 10 GB -> Seleccionar
+    Firewall: NO marcar HTTP ni HTTPS (solo SSH; el 80 se abrirá por regla con tag después)
+    Opciones avanzadas -> Redes -> interfaz de red: default, IP externa Efímera
+    Opciones avanzadas -> Metadatos -> Agregar elemento:
+      Clave: user-data
+      Valor: (pega el CONTENIDO de cloud-init-docker-ga110.yaml)
+    (Opcional) Etiquetas de red: déjalo vacío por ahora; añadirás web-ga110 en el bloque 4.
+  -> Crear.
+
+  Espera ~2-4 min a que cloud-init termine (instala paquetes).
+
+1.3 VERIFICAR cloud-init y Docker (SSH a docker-ga110)
+  Desde tu terminal local:
+    ssh ubuntu@<IP_EXTERNA_docker-ga110>    (contraseña: la del cloud-init, p. ej. ArsoP7.2026)
+
+  Dentro de docker-ga110:
+    cloud-init status --long          # debe decir status: done
+    docker --version
+    docker compose version
+    docker-compose version            # wrapper -> docker compose
+    terraform version
+    sudo -n ls /                     # debe funcionar SIN pedir contraseña (ubuntu admin con NOPASSWD)
+    id ubuntu                         # debe incluir grupo docker
+    grep ^PasswordAuthentication /etc/ssh/sshd_config.d/00-password-auth.conf  # yes
+    swapon --show                     # swapfile de 2G
+
+  Si cloud-init sigue "running", espera y vuelve a mirar:
+    sudo tail -f /var/log/cloud-init-output.log
+
+1.4 CREAR Y ASOCIAR EL VOLUMEN voldocker-ga110 (consola) — apdo 2
+  Compute Engine -> Discos -> Crear disco:
+    Nombre: voldocker-ga110
+    Tipo: Disco persistente estándar
+    Tamaño: 10 GB
+    Región/zona: us-central1-a  (MISMA zona que la MV)
+    Origen: Disco en blanco
+  -> Crear.
+
+  Asociarlo a la MV:
+    Compute Engine -> Instancias de VM -> docker-ga110 -> Editar
+      -> Discos adicionales -> Adjuntar disco existente -> voldocker-ga110
+      -> Modo: Lectura/escritura
+      -> Al eliminar la instancia: conservar disco (por defecto)
+    -> Guardar.
+
+  (El disco aparece como /dev/sdb dentro de la MV.)
+
+1.5 FORMATEAR Y MONTAR PERMANENTEMENTE en /home/ubuntu/ga110 (SSH) — apdo 2
+  Dentro de docker-ga110:
+
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT   # verás sdb de 10G sin formato
+
+    # Formatear SOLO si no tiene sistema de ficheros (NO lo repitas si ya tiene datos)
+    sudo blkid /dev/sdb || sudo mkfs.ext4 -L voldocker-ga110 /dev/sdb
+
+    sudo mkdir -p /home/ubuntu/ga110
+    # Montaje permanente por UUID (no por /dev/sdb, que podría cambiar)
+    UUID=$(sudo blkid -s UUID -o value /dev/sdb)
+    echo "UUID=$UUID /home/ubuntu/ga110 ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+    sudo mount -a
+    sudo chown -R ubuntu:ubuntu /home/ubuntu/ga110
+
+  Verificar:
+    findmnt /home/ubuntu/ga110        # debe mostrar /dev/sdb ext4
+    df -h /home/ubuntu/ga110
+    grep ga110 /etc/fstab
+
+  (Hay script de ayuda en el repo: scripts/verificar-volumen.sh; y arreglar-alias-voldocker.sh si GCP no crea el alias by-id.)
+
+1.6 COPIAR EL SCRIPT Y CREAR LA WEB (apdo 3)
+  El volumen YA está montado en /home/ubuntu/ga110 (importante: si copias antes de montar, el fichero queda oculto bajo el montaje).
+
+  Opción A (desde tu portátil, scp del cloud-init como "script-ga110.sh"):
+    scp ARSO/Practica_7/cloud-init-docker-ga110.yaml ubuntu@<IP_EXTERNA_docker-ga110>:/home/ubuntu/ga110/script-ga110.sh
+
+  Opción B (dentro de docker-ga110, si ya lo tienes en otro sitio): copiarlo a /home/ubuntu/ga110/script-ga110.sh.
+
+  Crear la página web pedida:
+    mkdir -p /home/ubuntu/ga110/html
+    cat > /home/ubuntu/ga110/html/index.html <<'HTML'
+    <html><body><h1>Hola desde la MV docker-ga110!</h1></body></html>
+    HTML
+
+  Comprobar:
+    ls -la /home/ubuntu/ga110/
+    cat /home/ubuntu/ga110/html/index.html
+    test -f /home/ubuntu/ga110/script-ga110.sh && echo "script OK"
+
+1.7 (EXTRA) CREAR OTRO USUARIO QUE ENTRE POR SSH SOLO CON CONTRASEÑA
+  Objetivo: tener un segundo usuario (ej. alumno2) que inicie sesión por SSH usando contraseña
+  (no con clave). Pasos simples, dentro de docker-ga110:
+
+  1) Crear el usuario (te pedirá la contraseña y unos datos; puedes dejar los datos en blanco con Enter):
+       sudo adduser alumno2
+
+  2) Comprobar que existe:
+       id alumno2
+
+  3) Asegurarte de que NO tiene clave SSH autorizada (así no podrá entrar por clave):
+       sudo ls -la /home/alumno2/.ssh 2>/dev/null || echo "sin carpeta .ssh (correcto)"
+
+  4) Confirmar que SSH permite contraseña (ya lo dejó cloud-init, pero se comprueba):
+       sudo grep ^PasswordAuthentication /etc/ssh/sshd_config.d/00-password-auth.conf
+     Debe mostrar: PasswordAuthentication yes
+     Si por algún motivo no estuviera en yes:
+       echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/00-password-auth.conf
+       sudo systemctl restart ssh
+
+  5) Probar desde tu terminal local (pedirá la contraseña de alumno2, NO una clave):
+       ssh alumno2@<IP_EXTERNA_docker-ga110>
+
+  Notas:
+  - Este usuario NO es administrador (no está en sudo). Es solo para acceso/pruebas.
+    Si el profesor pidiera que sea admin: sudo usermod -aG sudo alumno2
+  - "Solo por contraseña" aquí significa: no le ponemos ninguna clave en authorized_keys.
+    Como PasswordAuthentication está en yes, entrará con su contraseña.
+  - Si quisieras que ubuntu siga pudiendo usar su método y alumno2 SOLO contraseña,
+    la configuración global ya lo permite; no hace falta nada más.
+
+*********************************************************
+BLOQUE 2 — TERRAFORM Y EL CLÚSTER (apdo 4)
+*********************************************************
+Objetivo: desplegar 4 MVs Linux (nodo1..nodo4-ga110) en la red default, misma zona, con Docker
+instalado y acceso SSH por clave asimétrica usuario-ubuntu-ga110.pem.
+
+2.1 GENERAR LA CLAVE PARA LOS NODOS (en docker-ga110) — apdo 4
+  (Se genera EN docker-ga110 porque desde ahí Terraform/SSH administrará a los nodos.)
+    mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    ssh-keygen -t rsa -b 3072 -f ~/.ssh/usuario-ubuntu-ga110.pem -N "" -C "usuario-ubuntu-ga110"
+    chmod 600 ~/.ssh/usuario-ubuntu-ga110.pem
+    ls -l ~/.ssh/usuario-ubuntu-ga110.pem*
+
+  Se crean: usuario-ubuntu-ga110.pem (PRIVADA) y usuario-ubuntu-ga110.pem.pub (PÚBLICA).
+  NUNCA copies la privada fuera de docker-ga110.
+
+2.2 PREPARAR LOS FICHEROS DE TERRAFORM (en docker-ga110)
+  Copia el directorio Terraform del repo al volumen (para que quede guardado):
+    mkdir -p /home/ubuntu/ga110/Terraform
+  (Desde tu portátil):
+    scp -r ARSO/Practica_7/Terraform/* ubuntu@<IP_EXTERNA_docker-ga110>:/home/ubuntu/ga110/Terraform/
+
+  Dentro de docker-ga110:
+    cd /home/ubuntu/ga110/Terraform
+    cp terraform.tfvars.example terraform.tfvars
+    nano terraform.tfvars
+
+  terraform.tfvars (valores reales):
+    project_id    = "stunning-hull-435611-a1"
+    zone          = "us-central1-a"
+    region        = "us-central1"
+    login         = "ga110"
+    node_count    = 4
+    ssh_user      = "ubuntu"
+    ssh_public_key_path = "/home/ubuntu/.ssh/usuario-ubuntu-ga110.pem.pub"
+
+  Qué hace cada fichero (para poder explicarlo):
+  - providers.tf  -> provider "google" (proyecto/región/zona) y versión.
+  - variables.tf  -> variables (project, zone, login, node_count, ssh key, machine_type e2-micro...).
+  - main.tf       -> locals (nombres nodo1..nodoN-ga110), 1 google_compute_instance por nodo
+                     (e2-micro, ubuntu 24.04, disco estándar 10 GB, red default, IP efímera,
+                     tag web-ga110, metadata ssh-keys = "ubuntu:<clave.pub>", metadata startup-script
+                     que instala docker y añade ubuntu al grupo docker).
+  - outputs.tf    -> IPs interna/externa de cada nodo.
+  - startup-nodos.sh -> instala docker en los nodos (idempotente).
+
+  Seguridad/alcance: la clave pública se inyecta por metadata ssh-keys; el usuario es ubuntu.
+
+2.3 TERRAFORM INIT/PLAN/APPLY (en docker-ga110)
+    cd /home/ubuntu/ga110/Terraform
+    terraform init
+    terraform fmt -check
+    terraform validate
+    terraform plan -out=tfplan
+    terraform apply tfplan
+
+  Salida esperada: 4 instancias creadas. Luego:
+    terraform output
+    terraform output -json nodos > ~/ga110-ips.json
+    jq -r 'to_entries[] | "\(.key)\tint=\(.value.interna)\text=\(.value.externa)"' ~/ga110-ips.json
+
+  Anota las IPs (las externas cambian si paras las MVs; las internas NO).
+
+2.4 COMPROBAR ACCESO SSH POR CLAVE A LOS NODOS (desde docker-ga110) — apdo 4
+  Para cada nodo (ejemplo con la IP externa que te dio output):
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem -o StrictHostKeyChecking=accept-new ubuntu@<IP_EXTERNA_NODO1> 'hostname; docker --version; id'
+
+  Debe entrar SIN contraseña, mostrar nodo1-ga110, docker instalado y grupo docker.
+  Repite para nodo2/3/4. (El startup-script puede tardar 1-2 min tras el boot; si docker no aparece, espera y reintenta.)
+
+  Comprobación rápida en bucle:
+    for ip in $(jq -r 'to_entries[].value.externa' ~/ga110-ips.json); do
+      echo "=== $ip ===";
+      ssh -n -i ~/.ssh/usuario-ubuntu-ga110.pem -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 ubuntu@$ip 'hostname; docker --version' ;
+    done
+
+2.5 (OPCIONAL) SI SOLO QUIERES PROBAR TERRAFORM Y PARAR
+  Si aún no has configurado SSHFS/Swarm dentro de los nodos, puedes destruirlos para no gastar:
+    terraform destroy
+  A partir del bloque 3 NO uses destroy: detén las instancias para conservar el estado.
+
+*********************************************************
+BLOQUE 3 — SSHFS + SWARM + RÉPLICAS (apdos 5-8)
+*********************************************************
+
+3.1 ABRIR EL PUERTO WEB (80/8080/8081) SOLO A MVs ETIQUETADAS
+  (La base es "solo SSH"; el 80 se abre de forma controlada por tag, no a todas las MVs.)
+
+  Consola -> Red de VPC -> Firewall -> Crear regla de firewall:
+    Nombre: allow-web-ga110
+    Red: default
+    Dirección: Entrada | Acción: Permitir
+    Destinos: Etiquetas de destino especificadas -> web-ga110
+    Origen: Rangos IPv4 -> 0.0.0.0/0
+    Protocolos y puertos: TCP 80,8080,8081
+  -> Crear.
+
+  Estado verificado en el proyecto: las 5 MVs ya están RUNNING y con estos tags:
+    docker-ga110  10.128.0.13  34.46.238.16  allow-ssh,web-ga110
+    nodo1-ga110   10.128.0.17  34.66.197.122 ssh-ga110,web-ga110
+    nodo2-ga110   10.128.0.16  136.80.116.30 ssh-ga110,web-ga110
+    nodo3-ga110   10.128.0.14  136.71.8.41   ssh-ga110,web-ga110
+    nodo4-ga110   10.128.0.15  136.111.26.35 ssh-ga110,web-ga110
+  Reglas presentes en default: allow-ssh-ga110 (tcp:22, tag ssh-ga110), allow-web-ga110
+  (tcp:80/8080/8081, tag web-ga110) y default-allow-internal (todo desde 10.128.0.0/9).
+  Esa última es la que permite SSHFS y Swarm por IP INTERNA: no hace falta abrir 2377/7946/4789 a Internet.
+  Las IPs externas son efímeras; usa SIEMPRE la IP interna 10.128.0.13 para SSHFS.
+
+3.2 (APDO 5) VOLUMEN DOCKER SSHFS sshvolumen-ga110 EN LOS 4 NODOS
+
+  ARGUMENTO (qué y por qué)
+  -------------------------
+  GCP no permite adjuntar el mismo disco a varias MVs en lectura/escritura. Lo que hacemos
+  es exportar por SSH un directorio y montarlo como volumen Docker en cada host:
+    1) docker-ga110 tiene /home/ubuntu/ga110 montado sobre voldocker-ga110 (con el index.html).
+    2) Cada nodo genera su clave SSH y la autorizamos en docker-ga110.
+    3) Cada nodo instala el plugin vieux/sshfs, que monta
+         ubuntu@10.128.0.13:/home/ubuntu/ga110
+       y lo registra como volumen Docker "sshvolumen-ga110".
+    4) Cualquier contenedor que monte ese volumen ve los MISMOS ficheros en tiempo real.
+  Es la respuesta a la pregunta del vídeo: "¿cómo demuestras que el volumen comparte datos
+  entre contenedores en hosts distintos?" -> escribes un fichero en docker-ga110 y aparece
+  al instante dentro de contenedores en nodo1, nodo2, nodo3 y nodo4.
+
+  COMPROBACIÓN PREVIA (en docker-ga110, por SSH)
+  ---------------------------------------------
+    findmnt /home/ubuntu/ga110
+    ls -la /home/ubuntu/ga110
+    cat /home/ubuntu/ga110/html/index.html
+    ls -l ~/.ssh/usuario-ubuntu-ga110.pem
+    terraform -chdir=/home/ubuntu/ga110/Terraform output -json nodos > /home/ubuntu/ga110-ips.json
+    jq -r 'to_entries[] | "\(.key)\tint=\(.value.interna)\text=\(.value.externa)"' /home/ubuntu/ga110-ips.json
+
+  MÉTODO RECOMENDADO (script, hace todo)
+  --------------------------------------
+  Si no está en la MV, desde donde tengas el repo:
+    scp -r ARSO/Practica_7/scripts ubuntu@34.46.238.16:/home/ubuntu/ga110/
+  Dentro de docker-ga110:
+    chmod +x /home/ubuntu/ga110/scripts/preparar-sshfs.sh
+    /home/ubuntu/ga110/scripts/preparar-sshfs.sh
+  Por cada nodo el script: genera ~/.ssh/id_rsa, añade su pública a authorized_keys de
+  docker-ga110, prueba SSH sin contraseña a 10.128.0.13, instala el plugin
+    sudo docker plugin install --grant-all-permissions vieux/sshfs sshkey.source=/home/ubuntu/.ssh
+  siembra el known_hosts de root (el plugin corre como root), crea el volumen
+    sudo docker volume create -d vieux/sshfs \
+      -o sshcmd=ubuntu@10.128.0.13:/home/ubuntu/ga110 \
+      -o sshkey.source=/home/ubuntu/.ssh \
+      -o allow_other \
+      sshvolumen-ga110
+  y lo prueba con
+    sudo docker run --rm -v sshvolumen-ga110:/datos alpine ls /datos
+
+  MÉTODO MANUAL (si quieres ver qué pasa, en CADA nodo)
+  -----------------------------------------------------
+  Desde docker-ga110 entra a un nodo:
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem ubuntu@34.66.197.122     # nodo1
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem ubuntu@136.80.116.30     # nodo2
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem ubuntu@136.71.8.41       # nodo3
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem ubuntu@136.111.26.35     # nodo4
+  Dentro del nodo:
+    test -f ~/.ssh/id_rsa || ssh-keygen -t rsa -b 3072 -f ~/.ssh/id_rsa -N "" -q
+    cat ~/.ssh/id_rsa.pub            # copia esta línea
+  Vuelve a docker-ga110 y la añades:
+    echo "PEGA_AQUI_LA_CLAVE_PUBLICA_DEL_NODO" >> ~/.ssh/authorized_keys
+  Otra vez en el nodo:
+    ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes ubuntu@10.128.0.13 hostname
+    sudo docker plugin install --grant-all-permissions vieux/sshfs sshkey.source=/home/ubuntu/.ssh
+    sudo ssh -o StrictHostKeyChecking=accept-new -i /home/ubuntu/.ssh/id_rsa ubuntu@10.128.0.13 true
+    sudo docker volume create -d vieux/sshfs \
+      -o sshcmd=ubuntu@10.128.0.13:/home/ubuntu/ga110 \
+      -o sshkey.source=/home/ubuntu/.ssh -o allow_other sshvolumen-ga110
+    sudo docker run --rm -v sshvolumen-ga110:/datos alpine ls -la /datos
+  Repite en los 4 nodos. Debe aparecer html/ y script-ga110.sh.
+
+  VERIFICACIÓN FINAL (en cada nodo)
+  ---------------------------------
+    sudo docker plugin ls
+    sudo docker volume ls
+    sudo docker volume inspect sshvolumen-ga110
+  El inspect debe mostrar "Driver": "vieux/sshfs" y sshcmd=ubuntu@10.128.0.13:/home/ubuntu/ga110.
+
+3.3 (APDO 6) CONTENEDOR app-nodo1-ga110 (Nginx) CON LA WEB COMPARTIDA
+
+  ARGUMENTO
+  ---------
+  Nginx NO lleva la página dentro de la imagen: la lee del volumen SSHFS. Así se demuestra
+  que el almacenamiento es compartido. El contenedor corre en nodo1 y publica el puerto 80.
+
+  CONSOLA WEB (lo único que se hace aquí)
+  ---------------------------------------
+  Comprobar que nodo1-ga110 tiene tag web-ga110 y que allow-web-ga110 permite tcp:80.
+
+  CREAR EL CONTENEDOR (SSH en nodo1)
+  ----------------------------------
+    sudo docker run -d \
+      --name app-nodo1-ga110 \
+      --restart always \
+      -p 80:80 \
+      -v sshvolumen-ga110:/usr/share/nginx/html:ro \
+      nginx
+  -p 80:80 -> puerto 80 del nodo al contenedor.
+  -v ...:ro -> el document root de Nginx ES el volumen compartido, en solo lectura
+              (así el contenedor no puede borrar la web).
+  --restart always -> vuelve solo si se reinicia el nodo o Docker.
+
+  VERIFICACIÓN
+  ------------
+    sudo docker ps --filter name=app-nodo1-ga110
+    curl -s http://localhost | head
+  Navegador: http://34.66.197.122/  ->  "Hola desde la MV docker-ga110!"
+  Si no carga, mira el tag y la regla en consola; no es problema de la clave SSH.
+
+3.4 (APDO 7) DOCKER SWARM: 1 MANAGER + 3 WORKERS
+
+  ARGUMENTO
+  ---------
+  El enunciado pide exactamente un Manager y tres Workers. Elegimos nodo1-ga110 como Manager.
+  Swarm usa 2377/tcp, 7946 tcp/udp y 4789/udp. NO hace falta abrirlos al exterior:
+  default-allow-internal permite todo desde 10.128.0.0/9 y usamos la IP interna del manager.
+
+  INICIAR EL MANAGER (en nodo1)
+  -----------------------------
+    sudo docker swarm init --advertise-addr 10.128.0.17
+  Copia el comando que imprime:
+    sudo docker swarm join --token SWMTKN-1-... 10.128.0.17:2377
+
+  UNIR LOS WORKERS (nodo2, nodo3, nodo4)
+  --------------------------------------
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem ubuntu@136.80.116.30   # nodo2
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem ubuntu@136.71.8.41     # nodo3
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem ubuntu@136.111.26.35   # nodo4
+  En cada uno pega el join copiado.
+
+  VERIFICACIÓN (en nodo1)
+  -----------------------
+    sudo docker node ls
+  nodo1-ga110 -> Leader / Ready / Manager; nodo2, nodo3 y nodo4 -> Ready / Worker.
+  Si el token caducó: sudo docker swarm join-token worker
+
+  NOTA: app-nodo1-ga110 sigue como contenedor normal. Guárdate ya la captura/vídeo del
+  apartado 6 porque en el apartado 8 vamos a liberar el puerto 80 del nodo1.
+
+3.5 (APDO 8) SERVICIO app-cluster-ga110 CON 5 RÉPLICAS
+
+  DECISIÓN DEL PUERTO (importante, argumentada)
+  ---------------------------------------------
+  El enunciado pide "verificar navegando por el puerto 80 a la MV nodo2-login". Con el
+  routing mesh de Swarm, para que eso funcione el puerto 80 del manager debe estar libre.
+  Por tanto:
+    1) Ya grabaste el apartado 6 en http://34.66.197.122/.
+    2) Ahora borramos app-nodo1-ga110 (con rm -f: si solo lo paras, --restart always lo levanta).
+    3) Publicamos el servicio en 80:80.
+  Así, desde CUALQUIER nodo (incluido nodo2) se navega a http://IP_DEL_NODO/ y el routing
+  mesh envía la petición a cualquiera de las 5 réplicas.
+
+  LIBERAR EL PUERTO 80 EN nodo1
+  -----------------------------
+    sudo docker rm -f app-nodo1-ga110
+    sudo docker ps -a
+
+  CREAR EL SERVICIO (en nodo1, que es el Manager)
+  ----------------------------------------------
+    sudo docker service create \
+      --name app-cluster-ga110 \
+      --replicas 5 \
+      --publish published=80,target=80 \
+      --mount type=volume,source=sshvolumen-ga110,target=/usr/share/nginx/html,readonly \
+      nginx
+  --replicas 5 -> lo que pide el enunciado.
+  --publish published=80,target=80 -> puerto 80 en todos los nodos del swarm (routing mesh).
+  --mount ... source=sshvolumen-ga110 ... readonly -> LA CLAVE: las 5 réplicas leen la web
+  desde el volumen SSHFS montado en cada host.
+  Si algún nodo no tiene el volumen del apartado 5, sus tareas fallarán: por eso hay que
+  ejecutar el plugin/volumen en los 4 nodos, no solo en nodo1.
+
+  VERIFICACIÓN
+  ------------
+    sudo docker service ls                  # app-cluster-ga110 debe salir 5/5
+    sudo docker service ps app-cluster-ga110
+  Pruebas desde el navegador (o curl desde docker-ga110):
+    http://34.66.197.122/    (nodo1)
+    http://136.80.116.30/    (nodo2)  <-- la que pide el enunciado
+    http://136.71.8.41/      (nodo3)
+    http://136.111.26.35/    (nodo4)
+  Todas deben mostrar "Hola desde la MV docker-ga110!" aunque la réplica que responda
+  esté en otro nodo. Eso es el routing mesh.
+
+  ESCALAR (pregunta del vídeo)
+  ----------------------------
+    sudo docker service scale app-cluster-ga110=10
+    sudo docker service ps app-cluster-ga110
+    sudo docker service scale app-cluster-ga110=5      # dejarlo como pide el enunciado
+
+  DEMOSTRAR QUE EL VOLUMEN COMPARTE DATOS ENTRE HOSTS DISTINTOS
+  ------------------------------------------------------------
+  En docker-ga110:
+    echo "PRUEBA $(date)" | sudo tee /home/ubuntu/ga110/html/prueba.txt
+  Desde dos nodos distintos (nodo1 y nodo3):
+    sudo docker run --rm -v sshvolumen-ga110:/datos alpine cat /datos/html/prueba.txt
+  Argumento para el vídeo: "el fichero se escribió una sola vez en docker-ga110 y aparece
+  dentro de contenedores ejecutados en hosts diferentes porque todos montan el mismo volumen
+  SSHFS".
+
+  RESUMEN PARA EL VÍDEO (apdos 5-8)
+  ---------------------------------
+  - Apdo 5: docker plugin ls y docker volume inspect sshvolumen-ga110 en varios nodos;
+    el sshcmd apunta a ubuntu@10.128.0.13:/home/ubuntu/ga110 (IP interna, estable).
+  - Apdo 6: http://34.66.197.122/ -> web del contenedor de nodo1 leída desde el volumen.
+  - Apdo 7: docker node ls -> 1 Leader + 3 Workers.
+  - Apdo 8: docker service ps app-cluster-ga110 (réplicas en hosts distintos), navegar por
+    nodo2:80, escalar a 10 y volver a 5, y enseñar prueba.txt leído desde dos nodos.
+
+*********************************************************
+BLOQUE 4 — SUBDOMINIOS (docker-compose) en docker-ga110 (apdo 9)
+*********************************************************
+Objetivo: central.ejemplo.com y sucursal.ejemplo.com sirviendo webs distintas mediante
+nginx-proxy (jwilder/nginx-proxy) + dos contenedores Apache (httpd).
+
+4.1 PREPARAR DIRECTORIOS EN EL VOLUMEN COMPARTIDO
+  En docker-ga110:
+    mkdir -p /home/ubuntu/ga110/servidorWeb/central
+    mkdir -p /home/ubuntu/ga110/servidorWeb/sucursal
+
+4.2 DOCKERFILES (contenido pedido por el enunciado)
+  /home/ubuntu/ga110/servidorWeb/central/Dockerfile:
+    FROM httpd:latest
+    RUN echo "<html><body><h1>A</h1>Esta es la central de la empresa ga110.</body></html>" > /usr/local/apache2/htdocs/index.html
+
+  /home/ubuntu/ga110/servidorWeb/sucursal/Dockerfile:
+    FROM httpd:latest
+    RUN echo "<html><body><h1>A</h1>Esta es la sucursal de la empresa ga110.</body></html>" > /usr/local/apache2/htdocs/index.html
+
+4.3 docker-compose.yml (base del enunciado, con nombres reales)
+  /home/ubuntu/ga110/servidorWeb/docker-compose.yml:
+
+    services:
+      central:
+        build: ./central
+        environment:
+          VIRTUAL_HOST: central.ejemplo.com
+        restart: always
+      sucursal:
+        build: ./sucursal
+        environment:
+          VIRTUAL_HOST: sucursal.ejemplo.com
+        restart: always
+      nginx-proxy:
+        image: jwilder/nginx-proxy
+        ports:
+          - "80:80"
+        volumes:
+          - /var/run/docker.sock:/tmp/docker.sock:ro
+        restart: always
+        privileged: true
+
+  (Ojo: el YAML del PDF viene con espacios raros; usa este limpio.)
+
+4.4 /etc/hosts EN docker-ga110 (como pide el enunciado)
+    sudo sh -c 'printf "127.0.0.1 central.ejemplo.com\n127.0.0.1 sucursal.ejemplo.com\n" >> /etc/hosts'
+    getent hosts central.ejemplo.com sucursal.ejemplo.com
+
+  NOTA: cloud-init puede reescribir /etc/hosts en reinicios; si tras reiniciar falla, repite esas líneas.
+  (El guion de demo incluye el mismo arreglo.)
+
+4.5 LIBERAR PUERTO 80 en docker-ga110 y levantar
+  El puerto 80 debe estar libre para nginx-proxy:
+    sudo docker ps --format 'table {{.Names}}\t{{.Ports}}'
+    # si hay algo en 0.0.0.0:80->... párarlo/quítalo
+
+  Levantar:
+    cd /home/ubuntu/ga110/servidorWeb
+    sudo docker compose build
+    sudo docker compose up -d
+    sudo docker compose ps
+
+4.6 VERIFICAR LOCALMENTE (en docker-ga110)
+    curl -s http://central.ejemplo.com | head
+    curl -s http://sucursal.ejemplo.com | head
+  Debe devolver cada página con el texto de central/sucursal y "ga110".
+
+4.7 HACERLO ACCESIBLE DESDE EL EXTERIOR (lo que pide la demo del apdo 9)
+  Problema: nginx-proxy enruta por la cabecera Host (VIRTUAL_HOST). Desde fuera NO puedes usar
+  "central.ejemplo.com" porque ese nombre no resuelve a tu IP pública.
+
+  Solución práctica (la más clara para justificar): exponer por rutas /central y /sucursal en el puerto 80
+  usando la IP pública de docker-ga110. Para ello se añade un router nginx (o se ajusta la config) que
+  haga proxy_pass por path. Una forma simple y compatible con lo montado:
+    - añadir en servidorWeb un contenedor nginx "router" que escuche :80 y enrute:
+        location /central  -> http://central/
+        location /sucursal -> http://sucursal/
+    - y hacer que nginx-proxy no publique 80 directamente, o usar el router como frontal.
+
+  (El repo trae servidorWeb/router.conf como referencia; aplica el ajuste equivalente a tu docker-compose.)
+
+  También debes:
+  - Añadir tag de red web-ga110 a docker-ga110 (Compute Engine -> docker-ga110 -> Editar -> Etiquetas de red).
+  - La regla allow-web-ga110 (tcp 80) ya existe y aplica a instancias con tag web-ga110.
+
+  Entonces desde tu portátil/navegador:
+    curl http://<IP_EXTERNA_DOCKER_GA110>/central
+    curl http://<IP_EXTERNA_DOCKER_GA110>/sucursal
+    (o lynx http://<IP_EXTERNA_DOCKER_GA110>/central ...)
+
+  Justificación en vídeo: "He publicado el puerto 80 en la MV con un frontal que enruta por path
+  (/central, /sucursal) porque VIRTUAL_HOST depende del header Host; desde el exterior no resuelve
+  central.ejemplo.com. Abrí el 80 solo para MVs con tag web-ga110 mediante allow-web-ga110."
+
+*********************************************************
+BLOQUE 5 — STACK SWARM (Tomcat + WordPress) (apdo 10)
+*********************************************************
+Objetivo: ejecutar el servicio web en el cluster Swarm (no en docker-ga110), usando el volumen
+compartido /home/ubuntu/ga110 de docker-ga110. Central = Tomcat, Sucursal = WordPress+MariaDB.
+
+5.1 PREPARAR DIRECTORIO servidorWeb2 EN EL VOLUMEN COMPARTIDO
+  (Se hace en docker-ga110; al estar en /home/ubuntu/ga110, los nodos lo ven por SSHFS.)
+    mkdir -p /home/ubuntu/ga110/servidorWeb2
+    cp /home/ubuntu/ga110/servidorWeb/docker-compose.yml /home/ubuntu/ga110/servidorWeb2/docker-compose.yml
+
+  (También puedes copiar la carpeta servidorWeb2 del repo con scp al volumen.)
+
+5.2 docker-compose.yml DEL STACK (adaptado a Swarm)
+  Archivo: /home/ubuntu/ga110/servidorWeb2/docker-compose.yml (ejemplo funcional)
+
+    services:
+      central:
+        image: tomcat:9.0-jdk17-temurin
+        environment:
+          VIRTUAL_HOST: central.ejemplo.com
+        volumes:
+          - sshvolumen-ga110:/usr/local/tomcat/webapps/central
+        networks: [webnet]
+        deploy:
+          replicas: 1
+          restart_policy:
+            condition: any
+
+      sucursal:
+        image: wordpress:latest
+        environment:
+          VIRTUAL_HOST: sucursal.ejemplo.com
+          WORDPRESS_DB_HOST: db:3306
+          WORDPRESS_DB_USER: wp
+          WORDPRESS_DB_PASSWORD: wpga110
+          WORDPRESS_DB_NAME: wordpress
+        volumes:
+          - sshvolumen-ga110:/var/www/html/sucursal
+        networks: [webnet]
+        depends_on: [db]
+        deploy:
+          replicas: 1
+          restart_policy:
+            condition: any
+
+      db:
+        image: mariadb:10.11
+        environment:
+          MARIADB_DATABASE: wordpress
+          MARIADB_USER: wp
+          MARIADB_PASSWORD: wpga110
+          MARIADB_ROOT_PASSWORD: rootga110
+        volumes:
+          - dbdata:/var/lib/mysql
+        networks: [webnet]
+        deploy:
+          replicas: 1
+          restart_policy:
+            condition: any
+
+      nginx-proxy:
+        image: jwilder/nginx-proxy
+        ports:
+          - "8081:80"          # 8081 para NO chocar con app-cluster-ga110 (que usa 8080) ni con otros en 80
+        volumes:
+          - /var/run/docker.sock:/tmp/docker.sock:ro
+        networks: [webnet]
+        deploy:
+          placement:
+            constraints: [node.role == manager]   # necesita el socket docker del manager
+          restart_policy:
+            condition: any
+
+    volumes:
+      sshvolumen-ga110:
+        external: true
+        name: sshvolumen-ga110
+      dbdata:
+
+    networks:
+      webnet:
+        driver: overlay
+
+  Puntos clave (para justificar):
+  - "image:" en vez de "build:" (Swarm/stack despliega imágenes; build local no se distribuye igual).
+  - central -> Tomcat; sucursal -> WordPress (+ MariaDB).
+  - Volumen compartido sshvolumen-ga110 (external: true) montado desde /home/ubuntu/ga110 (vía SSHFS).
+  - Tomcat sirve apps bajo /usr/local/tomcat/webapps/<nombre>; por eso se monta en .../webapps/central
+    y se accede por /central. (Crea un index.html mínimo en /home/ubuntu/ga110/central/index.html si hace falta.)
+  - WordPress necesita BD; se añade MariaDB (dbdata volumen local del servicio).
+  - nginx-proxy publica 8081:80 (el 80 lo usaba app-nodo1; el 8080 lo usa app-cluster-ga110).
+  - nginx-proxy se fija al manager (constraint) porque lee /var/run/docker.sock.
+  - network overlay para que los servicios se resuelvan por nombre entre nodos.
+  - restart_policy.condition: any para que se recuperen tras reinicio de MVs.
+
+5.3 PREPARAR CONTENIDO MÍNIMO PARA TOMCAT (en docker-ga110)
+    mkdir -p /home/ubuntu/ga110/central
+    cat > /home/ubuntu/ga110/central/index.html <<'HTML'
+    <html><body><h1>Central (Tomcat) - empresa ga110</h1></body></html>
+    HTML
+
+5.4 DESPLEGAR EL STACK (en el manager, nodo1)
+  Desde docker-ga110 puedes saltar a nodo1:
+    ssh -i ~/.ssh/usuario-ubuntu-ga110.pem ubuntu@<IP_EXTERNA_NODO1>
+
+  En nodo1 (manager, swarm activo):
+    cd /home/ubuntu/ga110/servidorWeb2    # visible por SSHFS (o copia el fichero)
+    sudo docker stack deploy --compose-file docker-compose.yml servweb
+
+  Verificar:
+    sudo docker stack services servweb
+    sudo docker stack ps servweb
+    sudo docker service ls
+
+  Espera a que los servicios estén 1/1 (WordPress tarda un poco).
+
+5.5 PROBAR (navegador / curl)
+  Desde tu portátil o desde docker-ga110:
+    curl -H "Host: central.ejemplo.com"  http://<IP_EXTERNA_NODO1>:8081/central/
+    curl -H "Host: sucursal.ejemplo.com" http://<IP_EXTERNA_NODO1>:8081/
+
+  O por IP/ruta según cómo quede el proxy. Si nginx-proxy enruta por VIRTUAL_HOST:
+    curl --resolve central.ejemplo.com:8081:<IP_EXTERNA_NODO1> http://central.ejemplo.com:8081/central/
+    curl --resolve sucursal.ejemplo.com:8081:<IP_EXTERNA_NODO1> http://sucursal.ejemplo.com:8081/
+
+  (Ajusta la ruta según la config real del proxy/paths; lo importante es demostrar central=Tomcat, sucursal=WordPress.)
+
+5.6 VERIFICAR ACCESO POR IP PRIVADA Y PÚBLICA DEL LÍDER Y WORKERS
+  - IP pública/privada del leader (nodo1) en el puerto publicado (8081): responde (el routing mesh de Swarm
+    publica el puerto en los nodos del swarm; el proxy está constrained al manager, por eso la IP del manager es la segura).
+  - Prueba también IPs de workers: con routing mesh el puerto 8081 puede responder, pero el contenedor nginx-proxy
+    corre en el manager; documenta lo que observes (esto es justo lo que pregunta el enunciado).
+
+5.7 PERSISTENCIA TRAS REINICIO (lo pide el apdo 10)
+  - Los servicios están como stack con restart_policy condition:any -> se re-despliegan.
+  - Docker habilitado (systemctl enable docker) en nodos (lo hizo startup-script/cloud-init).
+  - Para que TODO vuelva tras reiniciar MVs: basta con que Docker arranque y el swarm recupere;
+    los volúmenes SSHFS pueden necesitar que docker-ga110 esté arriba. Si un montaje SSHFS queda colgado tras reinicio:
+      en el nodo afectado: sudo systemctl restart docker
+      (app-nodo1 con --restart always vuelve solo; los servicios swarm se reubican).
+  - /etc/hosts de docker-ga110 se regenera por cloud-init: hay que reponer las líneas de ejemplo.com si reinicias.
+  - known_hosts puede fallar si cambian IPs externas recicladas: ssh-keygen -R <ip>.
+
+*********************************************************
+BLOQUE 6 — LIMPIEZA (OBLIGATORIO)
+*********************************************************
+Orden recomendado:
+  1) En nodo1 (manager): eliminar stack/servicios/contenedores
+       sudo docker stack rm servweb
+       sudo docker service rm app-cluster-ga110
+       sudo docker rm -f app-nodo1-ga110 2>/dev/null || true
+  2) (Opcional) dejar swarm: en workers `sudo docker swarm leave`, en manager `sudo docker swarm leave --force`.
+  3) Desde docker-ga110 (Terraform): destruir nodos
+       cd /home/ubuntu/ga110/Terraform
+       terraform destroy -auto-approve
+  4) Consola: parar y borrar docker-ga110 (Compute Engine -> VM -> Eliminar).
+  5) Consola: Compute Engine -> Discos -> borrar voldocker-ga110 (si ya no lo necesitas) y cualquier disco huérfano.
+  6) Consola: Red de VPC -> Firewall -> borrar allow-web-ga110 (y allow-ssh-internal-ga110 si la creaste). NO borrar default-allow-* que quieras conservar salvo default-allow-rdp que ya quitamos.
+  7) Consola: Red de VPC -> Direcciones IP -> comprobar que no hay IPs reservadas sin usar.
+  8) Verificar (local, solo lectura):
+       gcloud compute instances list
+       gcloud compute disks list
+       gcloud compute addresses list --filter="status=RESERVED"
+       gcloud compute firewall-rules list --filter="name~ga110"
+  9) Facturación -> informes: comprobar al día siguiente.
+
+*********************************************************
+GUION DE VÍDEO (3 momentos del enunciado)
+*********************************************************
+Normas: cara y escritorio visibles, fecha/hora visible, demostración en tiempo real, responde preguntas.
+
+VÍDEO/DEMO 1 (tras apdo 8): almacenamiento compartido + swarm
+  - Muestra docker-ga110 y los 4 nodos (Compute Engine) y el volumen voldocker-ga110 montado:
+      findmnt /home/ubuntu/ga110; ls /home/ubuntu/ga110/html
+  - En nodo1: docker volume ls (sshvolumen-ga110) y docker run --rm -v sshvolumen-ga110:/datos alpine ls /datos
+  - Navega a http://IP_NODO1 (app-nodo1-ga110) y a http://IP_NODO2:8080 (app-cluster-ga110).
+  - docker node ls (1 leader, 3 workers). docker service ps app-cluster-ga110 (muestra en qué host corre cada réplica).
+  - Escala: docker service scale app-cluster-ga110=10 y vuelve a mostrar ps.
+  - Explica: "el volumen SSHFS monta /home/ubuntu/ga110 de docker-ga110 en todos los nodos; por eso todos los contenedores
+    ven el mismo index.html aunque se ejecuten en hosts distintos. Puedo comprobarlo creando un fichero en el volumen y leyéndolo desde otro nodo/contenedor."
+
+VÍDEO/DEMO 2 (apdo 9): subdominios
+  - Muestra docker-compose.yml, Dockerfiles y /etc/hosts.
+  - curl http://central.ejemplo.com y curl http://sucursal.ejemplo.com desde docker-ga110.
+  - Desde fuera: lynx/curl http://IP_PUBLICA_DOCKER/central y /sucursal.
+  - Justifica: VIRTUAL_HOST enruta por Host; para acceso externo por IP usé rutas /central y /sucursal en el frontal + regla firewall allow-web-ga110 por tag web-ga110.
+
+VÍDEO/DEMO 3 (apdo 10): stack en Swarm
+  - docker stack services servweb; docker stack ps servweb.
+  - Accede a central (Tomcat) y sucursal (WordPress) por IP leader (pública y privada) y comenta workers.
+  - Explica modificaciones: build->image, volumen sshvolumen-ga110 external, network overlay, puertos (8081) para no colisionar, restart_policy, constraint del proxy al manager.
+  - Reinicio (si lo demuestras): muestra que los servicios vuelven.
+
+*********************************************************
+RESPUESTAS / ARGUMENTOS (para el vídeo)
+*********************************************************
+- ¿En qué host se ejecutan app-nodo1-ga110 y app-cluster-ga110?
+  app-nodo1-ga110 corre en nodo1 (contenedor local con -p 80:80). app-cluster-ga110 es un servicio Swarm
+  con 5 réplicas repartidas por el scheduler entre los nodos (se ve con docker service ps app-cluster-ga110).
+
+- ¿Se puede navegar desde nodo3?
+  Sí, por IP de nodo3 al puerto publicado (8080) gracias al routing mesh de Swarm (si el servicio está publicado).
+  También por la IP de nodo2 como pide el enunciado.
+
+- ¿Cómo comprobar que el volumen comparte datos entre contenedores en hosts distintos?
+  Crear/editar un fichero en /home/ubuntu/ga110/html desde docker-ga110 (o desde un contenedor que monte el volumen)
+  y hacer curl desde contenedores/servicios en nodos diferentes: todos ven el cambio al instante. Ejemplo:
+    echo "prueba $(date)" | sudo tee /home/ubuntu/ga110/html/prueba.txt
+    sudo docker run --rm -v sshvolumen-ga110:/datos alpine cat /datos/html/prueba.txt  (en nodo1 y en nodo3)
+
+- ¿Por qué SSHFS usa la IP INTERNA de docker-ga110?
+  Porque es tráfico dentro de la misma VPC (gratis, estable) y la IP interna no cambia al parar/arrancar la MV.
+  La IP externa sí cambia.
+
+- ¿Qué pasa al reiniciar?
+  Docker arranca (enabled). Contenedores con --restart always vuelven. Servicios Swarm se reprograman.
+  El montaje SSHFS depende de que docker-ga110 esté arriba; si queda colgado: systemctl restart docker en el nodo.
+  cloud-init puede reescribir /etc/hosts (reponer central/sucursal.ejemplo.com).
+
+*********************************************************
+CHECKLIST RÁPIDO (nombres ga110)
+*********************************************************
+MV: docker-ga110 (us-central1-a, e2-micro, ubuntu 24.04, disco 10GB estándar, IP efímera)
+Disco: voldocker-ga110 (10GB, estándar, us-central1-a) montado en /home/ubuntu/ga110 (UUID en fstab)
+Ficheros: /home/ubuntu/ga110/script-ga110.sh ; /home/ubuntu/ga110/html/index.html
+Clave nodos: ~/.ssh/usuario-ubuntu-ga110.pem (en docker-ga110)
+Terraform (en /home/ubuntu/ga110/Terraform): providers.tf, variables.tf, main.tf, outputs.tf, terraform.tfvars
+Nodos: nodo1-ga110 nodo2-ga110 nodo3-ga110 nodo4-ga110 (tag web-ga110)
+Firewall: allow-web-ga110 (tcp 80,8080,8081, target tag web-ga110, red default) ; default-allow-rdp eliminado
+Volumen docker: sshvolumen-ga110 (vieux/sshfs -> ubuntu@IP_INTERNA_DOCKER:/home/ubuntu/ga110)
+Contenedor: app-nodo1-ga110 (nodo1, nginx, -p 80:80, -v sshvolumen-ga110:/usr/share/nginx/html:ro)
+Swarm: nodo1 leader, nodo2-4 workers
+Servicio: app-cluster-ga110 (5 réplicas, nginx, publicado 8080:80, mount sshvolumen-ga110)
+Apdo 9: /home/ubuntu/ga110/servidorWeb/{docker-compose.yml,central/Dockerfile,sucursal/Dockerfile} + /etc/hosts
+Apdo 10: /home/ubuntu/ga110/servidorWeb2/docker-compose.yml ; stack "servweb" (tomcat+wordpress+mariadb+nginx-proxy:8081)
+Limpieza: terraform destroy + borrar VM/disco/regla/IPs reservadas.
+
+FIN.

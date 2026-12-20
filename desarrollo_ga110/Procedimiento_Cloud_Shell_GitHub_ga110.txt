@@ -1,0 +1,144 @@
+PROCEDIMIENTO ARSO — CLONAR LockIn EN CLOUD SHELL, CONSULTAR Y BORRAR SIN RASTRO
+================================================================================
+Fecha: 2026-12-20
+Repo: https://github.com/fca758/LockIn.git
+Usar SOLO en la sesión de Cloud Shell; no crear recursos de GCP.
+
+OBJETIVO
+--------
+1) Clonar el repo en Cloud Shell.
+2) Leer los datos (sin modificarlos).
+3) Al terminar, borrar el clon y quitar las huellas que deja Cloud Shell (historial,
+   caché de credenciales, archivos temporales).
+
+IMPORTANTE (aclaración)
+----------------------
+"Borrar el repositorio de la Cloud Shell" = borrar la COPIA LOCAL (el clon).
+El repo en GitHub NO se borra con este procedimiento. Si alguna vez quieres borrar
+también el remoto, es una acción distinta e irreversible (se indica al final).
+
+*********************************************************
+1. ANTES DE EMPEZAR (saber dónde estás)
+*********************************************************
+
+En la barra superior de GCP, icono ">" (Activar Cloud Shell). Espera a que aparezca
+el prompt. Comprueba:
+
+  pwd
+  ls -a | head -30
+
+Si ya existe una carpeta LockIn de una sesión anterior, BÓRRALA antes de clonar:
+  rm -rf ~/LockIn
+
+*********************************************************
+2. CLONAR
+*********************************************************
+
+Si el repo es público, basta con:
+
+  git clone --depth 1 https://github.com/fca758/LockIn.git
+
+(--depth 1 trae solo la última versión: menos datos y más rápido. Si necesitas todo
+el historial de commits, quita --depth 1.)
+
+Si el repo es PRIVADO, primero autentícate con el asistente de GitHub:
+
+  gh auth login
+  # elegir: GitHub.com > HTTPS > "Login with a web browser" > copiar el código de una sola vez
+  # y pegarlo en el navegador.
+
+Y después clonas con el mismo comando de arriba. NO pegues un token personal dentro
+del comando git clone: quedaría guardado en el historial de la terminal.
+
+Comprobar que ha ido bien:
+  cd ~/LockIn
+  git status -sb          # debe salir "## main...origin/main" y sin cambios
+  ls
+  find . -maxdepth 2 -type f | head -40
+
+*********************************************************
+3. ACCEDER A LOS DATOS (solo lectura)
+*********************************************************
+
+Desde ~/LockIn:
+
+  cat guias/practica01.txt                       # ver una guía completa
+  less guias/practica02.txt                      # leer página a página; q para salir
+  grep -R "SSHFS" . | head -20                   # buscar una palabra en todo el repo
+  find desarrollo_ga110 -type f -maxdepth 2      # listar los TXT de desarrollo
+  git log --oneline -5                           # ver los últimos commits
+
+Para leer sin ensuciar: NO uses nano/vim, NO hagas git add/commit/push.
+Si quieres copiar un fichero fuera de Cloud Shell, usa el menú "⋮ -> Download".
+Comprueba al final que no has cambiado nada:
+  git status --short        # no debe mostrar líneas
+
+*********************************************************
+4. SALIR DEL CLON
+*********************************************************
+
+  cd ~
+  pwd                       # debe mostrar /home/<tu-usuario>
+
+*********************************************************
+5. BORRAR EL CLON Y NO DEJAR RASTRO
+*********************************************************
+
+5.1 BORRAR LA COPIA DEL REPO
+  rm -rf ~/LockIn
+  ls -d ~/LockIn 2>/dev/null || echo "clon borrado"
+
+5.2 QUITAR LAS CREDENCIALES SI USASTE gh login
+  gh auth logout                 # borra el token de ~/.config/gh/hosts.yml
+  printf 'protocol=https\nhost=github.com\n\n' | git credential reject
+  # Solo si TÚ creaste este fichero para la sesión:
+  rm -f ~/.git-credentials
+  # NO borres ~/.gitconfig: es configuración propia de Cloud Shell, no un rastro
+  # del repo (a menos que hayas metido ahí un token a mano; en ese caso:
+  #   git config --global --unset-all credential.helper
+  # ).
+
+5.3 LIMPIAR HISTORIAL Y CACHÉ DE LECTURA
+  history -c && history -w      # historial de esta sesión
+  > ~/.bash_history             # historial persistido en el home de Cloud Shell
+  rm -f ~/.lesshst              # búsquedas hechas dentro de "less"
+  rm -f ~/.python_history ~/.wget-hsts 2>/dev/null || true
+
+5.4 (OPCIONAL PERO RECOMENDADO) ELIMINAR ARCHIVOS TEMPORALES
+  Si volcaste algún TXT a /tmp:
+    rm -f /tmp/*lockin* /tmp/practica0*.txt 2>/dev/null || true
+
+5.5 VERIFICAR QUE NO QUEDA NADA
+  find ~ -maxdepth 3 -iname '*lockin*' -print
+  history | tail -5
+  ls -a ~ | grep -i lockin || echo "sin rastro de LockIn en el home"
+  La primera orden debe NO devolver ninguna línea que apunte al clon.
+
+5.6 SI QUIERES CERTEZA TOTAL: REINICIAR CLOUD SHELL
+  Menú "⋮" de Cloud Shell -> "Reiniciar Cloud Shell" (Reset).
+  Eso borra el disco persistente del home entero: es la única forma garantizada de
+  que no quede NI el historial, NI cachés, NI ficheros temporales. OJO: también
+  borra cualquier otro archivo tuyo que tengas en el home de Cloud Shell.
+
+*********************************************************
+6. ¿Y SI QUIERO BORRAR TAMBIÉN EL REPO REMOTO?
+*********************************************************
+
+NO forma parte del procedimiento normal. Solo si se pide expresamente:
+
+  gh repo delete fca758/LockIn --confirm
+
+Es IRREVERSIBLE: elimina el repo de GitHub (commits, issues, todo). Hazlo solo si
+estás seguro de que nadie más lo necesita. Si solo querías "limpiar tu Cloud Shell",
+quédate en el paso 5.
+
+*********************************************************
+RESUMEN EN 6 LÍNEAS
+*********************************************************
+
+  git clone --depth 1 https://github.com/fca758/LockIn.git
+  cd ~/LockIn && ls && less guias/practica01.txt && git status --short
+  cd ~
+  rm -rf ~/LockIn
+  gh auth logout; history -c && history -w; > ~/.bash_history; rm -f ~/.lesshst
+  find ~ -maxdepth 3 -iname '*lockin*'     # debe salir vacío

@@ -1,0 +1,231 @@
+PLAN GCP ARSO — DESHABILITAR CUENTA DE FACTURACIÓN, PROYECTO NUEVO Y PERMISOS A SANJUAN
+=======================================================================================
+Alumno/sufijo: ga110
+Fecha: 2026-12-20
+Formato: TXT (plan de actuación, consola web primero; CLI opcional solo para verificar)
+Fuente: introducciones de las prácticas 1-4 (compartir proyecto con jsanjuan@ual.es)
+        + Procedimiento "Evitar cobros en GCP" del vault + Estudio/04_Protocolo_Proyecto_Nuevo.md
+
+OBJETIVO
+--------
+1) Deshabilitar/cerrar la cuenta de facturación antigua para que deje de generar cargos.
+2) Crear un proyecto nuevo y asignarle una cuenta de facturación ACTIVA.
+3) Conceder a jsanjuan@ual.es ("sanjuan") los mismos privilegios que el propietario,
+   tal como piden las introducciones de TODAS las prácticas.
+
+*********************************************************
+0. ACLARACIÓN CRÍTICA ANTES DE TOCAR NADA (lee esto primero)
+*********************************************************
+
+"Deshabilitar una cuenta de facturación" puede significar dos cosas distintas, y el
+ORDEN importa:
+
+  A) DESVINCULARLA de un proyecto -> el proyecto se queda sin facturación y GCP
+     bloquea los recursos (error 403: "This API method requires billing to be enabled").
+     Esto NO cierra la cuenta; se puede volver a vincular.
+
+  B) CERRARLA / DESACTIVARLA -> Google la marca como cerrada: deja de facturar,
+     deshabilita TODOS los proyectos vinculados y NO SE PUEDE ASIGNAR a un proyecto
+     nuevo (una cuenta cerrada no aparece para vincular).
+
+Por tanto el orden correcto es SIEMPRE:
+  1. Asegurar una cuenta ACTIVA para el proyecto nuevo.
+  2. Crear el proyecto nuevo y vincularle ESA cuenta activa.
+  3. Dar permisos a sanjuan.
+  4. Solo al final: desvincular y CERRAR la cuenta antigua (si ya no tiene proyectos).
+
+SI CIERRAS PRIMERO la cuenta antigua, después no podrás usarla para el proyecto nuevo
+y tendrás que crear otra. Es el error más habitual.
+
+Regla de oro de costes (del vault): los presupuestos solo AVISAN, no cortan. Para
+garantizar 0 € hay que borrar recursos o cerrar la cuenta de facturación.
+
+*********************************************************
+1. INVENTARIO Y COMPROBACIÓN (solo lectura, 2 minutos)
+*********************************************************
+
+CONSOLA:
+  - ☰ -> Facturación -> Resumen: tipo de cuenta (Free Trial / pago), crédito y caducidad.
+  - ☰ -> Facturación -> Administración de cuentas: lista de cuentas y su estado.
+  - ☰ -> Facturación -> Proyectos vinculados: qué proyectos usa cada cuenta.
+  - ☰ -> IAM y administración -> Proyectos: proyectos existentes y su estado.
+
+CLI opcional (desde Cloud Shell o local; SOLO consultar):
+  gcloud billing accounts list
+  gcloud billing projects list --billing-account=XXXXXX-XXXXXX-XXXXXX
+  gcloud projects list --format='table(projectId,lifecycleState,name)'
+  gcloud billing projects describe arso-lab-ga110-2 \
+    --format='value(billingAccountName,billingEnabled)'
+
+Anotar:
+  ID_CUENTA_ANTIGUA = ...
+  ID_CUENTA_NUEVA   = ...   (la que quedará ACTIVA; si no existe, hay que crearla)
+  PROYECTO_NUEVO    = arso-examen-ga110   (o arso-lab-ga110-nuevo en el laboratorio)
+
+El ID de cuenta de facturación NO es el ID del proyecto: formato XXXXXX-XXXXXX-XXXXXX.
+
+*********************************************************
+2. PREPARAR LA CUENTA DE FACTURACIÓN QUE SE VA A USAR
+*********************************************************
+
+CONSOLA -> Facturación -> Administración de cuentas -> Crear cuenta de facturación:
+  - Nombre: arso-ga110-facturacion
+  - Si es cuenta de pago, introducir el método de pago que corresponda.
+  - Si es Free Trial, NO pulsar "Actualizar/Upgrade": al vencer el crédito, una cuenta
+    actualizada empieza a cobrar a la tarjeta.
+
+Comprobar que la cuenta nueva está ACTIVA:
+  gcloud billing accounts describe ID_CUENTA_NUEVA --format='value(displayName,open)'
+Debe salir open=True. Una cuenta cerrada (open=False) NO sirve para el paso 4.
+
+Nota: si el alumno solo tiene la cuenta Free Trial y no quiere dar datos de tarjeta,
+entonces NO hay cuenta nueva: en ese caso se mantiene la única cuenta activa y se
+salta directamente al paso 3. El "cerrar cuenta antigua" se sustituye por "borrar
+recursos y desvincular proyectos" (opción A).
+
+*********************************************************
+3. CREAR EL PROYECTO NUEVO (consola web)
+*********************************************************
+
+☰ -> IAM y administración -> Proyectos -> Crear proyecto:
+  - Nombre del proyecto: ARSO ga110
+  - ID del proyecto: arso-examen-ga110  (ID único en todo Google; si está ocupado,
+    añade sufijo: arso-examen-ga110-2)
+  - Organización/carpeta: la que tengas; si no tienes organización, dejar "Sin organización".
+  -> Crear.
+
+Equivalente CLI (opcional):
+  gcloud projects create arso-examen-ga110 --name="ARSO ga110"
+  gcloud config set project arso-examen-ga110
+
+Comprobar que está ACTIVO:
+  gcloud projects describe arso-examen-ga110 --format='value(projectId,lifecycleState)'
+Debe salir ACTIVE.
+
+*********************************************************
+4. ASIGNAR LA FACTURACIÓN AL PROYECTO NUEVO
+*********************************************************
+
+CONSOLA (forma A, desde Facturación):
+  ☰ -> Facturación -> Proyectos vinculados -> "Asociar un proyecto" /
+  seleccionar el proyecto arso-examen-ga110 -> elegir la cuenta ID_CUENTA_NUEVA.
+
+CONSOLA (forma B, desde el proyecto):
+  ☰ -> (selector de proyecto) -> arso-examen-ga110 -> Facturación ->
+  "Asociar una cuenta de facturación" -> elegir ID_CUENTA_NUEVA -> Asociar.
+
+CLI equivalente (opcional):
+  gcloud billing projects link arso-examen-ga110 --billing-account=ID_CUENTA_NUEVA
+
+Verificar (IMPORTANTE: sin esto, cualquier creación de MV da 403):
+  gcloud billing projects describe arso-examen-ga110 \
+    --format='value(billingAccountName,billingEnabled)'
+Esperado: la cuenta nueva y "True".
+
+Si acabas de vincular y sigue dando 403 "requires billing to be enabled", ESPERA
+5-10 MINUTOS a que se propague; es comportamiento normal de GCP.
+
+GOTCHA ya visto en la P7: el proyecto stunning-hull-435611-a1 no tenía billing y
+terraform respondía "This API method requires billing to be enabled". Siempre
+comprueba este paso antes de crear recursos.
+
+*********************************************************
+5. DAR PRIVILEGIOS A SANJUAN (jsanjuan@ual.es)
+*********************************************************
+
+CONSOLA:
+  ☰ -> IAM y administración -> IAM -> Ver acceso -> Conceder acceso:
+    Principal:    jsanjuan@ual.es
+    Rol:          Propietario (roles/owner)
+    -> Guardar.
+  Es exactamente "los mismos privilegios que el propietario", que piden las
+  introducciones de las prácticas 1, 2, 3 y 4.
+
+CLI equivalente (opcional):
+  gcloud projects add-iam-policy-binding arso-examen-ga110 \
+    --member='user:jsanjuan@ual.es' --role='roles/owner'
+
+Verificar:
+  gcloud projects get-iam-policy arso-examen-ga110 \
+    --flatten='bindings[].members' \
+    --filter='bindings.members:jsanjuan@ual.es' \
+    --format='table(bindings.role)'
+Debe mostrar roles/owner.
+
+Notas:
+  - Si GCP dice que el dominio ual.es está restringido, pide al administrador de la
+    organización que permita añadir cuentas externas (o usa la cuenta institucional
+    ga110@inlumine.ual.es como alternativa temporal).
+  - Con Owner, sanjuan puede crear/borrar recursos y gestionar IAM: no hace falta
+    añadirle ningún rol más. NO borrar esta entrada en la limpieza.
+
+*********************************************************
+6. DESHABILITAR / CERRAR LA CUENTA ANTIGUA (al final)
+*********************************************************
+
+6.1 DESVINCULARLA DE SUS PROYECTOS (si aún los tiene)
+ ☰ -> Facturación -> Proyectos vinculados -> elegir la cuenta antigua ->
+ quitar/desvincular cada proyecto (o, desde cada proyecto, Facturación -> Desvincular).
+ CLI equivalente:
+   gcloud billing projects unlink PROYECTO_VIEJO --quiet
+ Tras esto, los proyectos viejos dejan de poder crear recursos (403 billing).
+ Eso es INTENCIONADO: son los proyectos que ya no usamos.
+
+6.2 BORRAR RECURSOS ANTES DE CERRAR (para no pagar el último día)
+  En cada proyecto viejo: VMs, discos, IPs reservadas, snapshots, imágenes, buckets,
+  clústeres. Un disco o una IP estática huérfana facturan aunque no haya MV.
+  Checklist rápido:
+    gcloud compute instances list
+    gcloud compute disks list
+    gcloud compute addresses list
+    gcloud compute snapshots list
+    gcloud compute images list --no-standard-images
+
+6.3 CERRAR LA CUENTA ANTIGUA (deshabilitación definitiva)
+ ☰ -> Facturación -> Administración de cuentas -> abrir la cuenta antigua ->
+ "Cerrar cuenta de facturación" -> confirmar.
+ Efectos: deja de cobrar, se desactivan sus proyectos y desaparece de la lista de
+ cuentas disponibles para vincular. NO hay comando gcloud para cerrarla: se hace
+ en la consola web.
+ Comprobar:
+   gcloud billing accounts list
+ La cuenta cerrada ya NO debe aparecer (o aparece como cerrada).
+
+6.4 SI SOLO QUERÍAS "DESHABILITAR" SIN CERRAR
+ No pulses "Cerrar": limitate al paso 6.1 (desvincular). La cuenta sigue existiendo
+ y se podría volver a usar, pero ningún proyecto la está gastando.
+
+*********************************************************
+7. VERIFICACIÓN FINAL (checklist)
+*********************************************************
+
+[ ] gcloud projects describe arso-examen-ga110 -> lifecycleState ACTIVE.
+[ ] gcloud billing projects describe arso-examen-ga110 -> billingEnabled True
+    y billingAccountName = ID_CUENTA_NUEVA.
+[ ] IAM del proyecto nuevo: jsanjuan@ual.es con roles/owner.
+[ ] Cuenta antigua: sin proyectos vinculados y CERRADA (o desvinculada si solo se
+    quería deshabilitar).
+[ ] Sin recursos huérfanos en los proyectos viejos (discos/IPs/snapshots=borrados).
+[ ] NO se ha tocado la red "default", sus reglas default-*, ni el IAM del profesor.
+[ ] (Opcional) APIs habilitadas en el proyecto nuevo:
+      gcloud services enable compute.googleapis.com cloudbilling.googleapis.com \
+        storage.googleapis.com
+    Comprobar: gcloud services list --enabled --format='value(config.name)' | sort
+
+*********************************************************
+8. GOTCHAS / RESPUESTAS PARA EL VÍDEO O EL EXAMEN
+*********************************************************
+
+- "¿Por qué no puedo asignar la cuenta que acabo de cerrar?" Porque una cuenta
+  cerrada no está disponible para vincular; hay que crear una nueva o no cerrarla.
+- "¿Por qué el proyecto nuevo da 403 al crear una MV?" Porque no tiene facturación
+  vinculada o aún no se ha propagado (espera 5-10 min).
+- "¿El presupuesto corta el gasto?" No: solo avisa. Cero euros se garantiza con
+  recursos borrados y/o cuenta cerrada.
+- "¿Qué pasa con los créditos FreeTrialUpgrade?" Si la cuenta se actualizó a pago,
+  el crédito restante se consume primero; al agotarse o vencer, factura a tarjeta.
+  Borra recursos antes de esa fecha o cierra la cuenta.
+- "¿Puedo dar Owner a sanjuan desde la cuenta de facturación?" No es lo mismo:
+  el permiso del enunciado es sobre el PROYECTO (IAM del proyecto), no sobre la
+  cuenta de facturación. Usa IAM del proyecto.
+- Nunca compartas el ID completo de la cuenta de facturación ni claves JSON en el repo.

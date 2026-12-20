@@ -1,0 +1,634 @@
+PRÁCTICA 4 ARSO — DESARROLLO PASO A PASO (DETALLADO)
+=====================================================
+Alumno/sufijo: ga110
+Proyecto GCP: arso-lab-ga110-2
+Zona: us-central1-a | Región: us-central1
+Cuenta usada: gauteri0304@gmail.com
+Fecha de ejecución: 2026-12-19
+
+Documento generado a petición del alumno: desarrollo completo de lo realizado hasta
+quedarnos en el punto del masquerade + verificación desde el servidor (sale a Internet
+con la IP pública de la Mikrotik). Se detiene aquí a propósito (no se hace dst-nat/RDP
+ni los apartados posteriores). El desarrollo se redacta como procedimiento en WebFig
+(interfaz web de RouterOS), que es la forma pedida; cuando hubo que usar consola/REST
+por necesidad técnica se indica y se da el equivalente en WebFig.
+
+
+*********************************************************
+1. CREDENCIALES DE ACCESO A LA MIKROTIK (LO QUE PIDE EL CHAT)
+*********************************************************
+
+WebFig (interfaz web del router):
+  - URL:      http://35.253.171.160/
+              (IP pública EFÍMERA de la VM mikrotik-ga110 en net-ga110)
+  - Usuario:  admin
+  - Password: TravisMFScott21
+
+Notas importantes:
+  - La IP pública es EFÍMERA: si se apaga/enciende la VM puede cambiar. Para
+    obtener la actual:
+      gcloud compute instances describe mikrotik-ga110 --zone=us-central1-a \
+        --format='value(networkInterfaces[0].accessConfigs[0].natIP)'
+  - En el primer arranque RouterOS pedía aceptar la licencia y cambiar la contraseña
+    vacía por defecto. Se dejó la contraseña indicada arriba (TravisMFScott21).
+  - Acceso alternativo (consola serie GCP, por si WebFig no responde):
+      gcloud compute connect-to-serial-port mikrotik-ga110 --zone=us-central1-a --port=1
+    Login: admin / Password: TravisMFScott21
+  - Acceso REST (equivalente, usado para verificar): http://35.253.171.160/rest/...
+    con autenticación básica admin:TravisMFScott21.
+
+
+*********************************************************
+2. OBJETIVO (según PDF Pratica_4_2026-27.pdf)
+*********************************************************
+
+Crear una topología de red privada con Mikrotik en cloud:
+  - net-ga110 (10.0.0.0/24)  : red "de proyecto/pública" donde vive el router.
+  - net2-ga110 (192.168.2.0/24): red privada de usuario (sin salida directa a Internet).
+  - mikrotik-ga110: router con 2 NICs, hace NAT (masquerade) para que net2 salga a Internet.
+  - servidor-ga110: Ubuntu en net2, sin IP externa; navega a Internet a través del router.
+
+Parada solicitada: hasta "masquerade + verificación en el servidor de que sale a
+Internet con la IP pública de la Mikrotik" (apartados 3 y 7). No se hace:
+  - apartado 8 (cliente + ruta hacia net2 + pregunta de acceso desde exterior a IP pública
+    del router hacia el servidor web) -> requiere además el dst-nat del apartado 9/10.
+  - apartados 9, 10, 11 (RDP/Windows, dst-nat persistente, etc.).
+
+
+*********************************************************
+3. QUÉ SE BORRÓ Y QUÉ SE CONSERVÓ (limpieza desde cero)
+*********************************************************
+
+Se borró TODO lo anterior de la práctica (por orden, para respetar dependencias):
+  1. VMs (con sus discos): rescue-ga110, mikrotik-ga110, servidor-ga110
+       gcloud compute instances delete <vm> --zone=us-central1-a --delete-disks=all --quiet
+  2. Reglas de firewall propias: allow-iap-ga110, allow-iap-net2-ga110,
+     allow-internal2-ga110, allow-mikrotik-from-net2-ga110,
+     allow-servidor-from-net2-ga110, allow-ssh-mikrotik-ga110, allow-ssh-net2-ga110,
+     allow-ssh-rescue-ga110, allow-web-router-ga110, tuputamadre
+       gcloud compute firewall-rules delete <regla> --quiet
+  3. Ruta: usarouter-ga110
+       gcloud compute routes delete usarouter-ga110 --quiet
+  4. Connectivity test temporal: test-net2-mikrotik
+  5. Subredes: subnet2, subnet-a
+       gcloud compute networks subnets delete <subred> --region=us-central1 --quiet
+  6. Redes: net2-ga110, net-ga110
+       gcloud compute networks delete <red> --quiet
+
+Se CONSERVÓ (expreso, pedido por el alumno):
+  - imagen-mikrotik-ga110 (READY, 1 GB)  -> imagen CHR importada
+  - bucket gs://arso-lab-ga110-2-chr      -> donde se subió el CHR
+  - red default y sus reglas default-*    -> recursos por defecto de GCP
+  - allow-shellinabox-ga110               -> regla propia preexistente en default
+
+Justificación: la imagen cuesta 0 € en almacenamiento apreciable para el laboratorio
+y rehacerla obliga a reimportar el CHR; el bucket igual. Borrar redes/VMs/discos evita
+coste.
+
+
+*********************************************************
+4. APARTADO 1 (PDF) — REDES, SUBREDES Y ROUTER GCP
+*********************************************************
+
+4.1. Crear la VPC "net-ga110" (red del router, con salida a Internet por defecto GCP):
+     gcloud compute networks create net-ga110 --subnet-mode=custom
+
+4.2. Crear la VPC "net2-ga110" (red privada de usuario):
+     gcloud compute networks create net2-ga110 --subnet-mode=custom
+
+4.3. Crear subredes:
+     gcloud compute networks subnets create subnet-a \
+       --network=net-ga110 --region=us-central1 --range=10.0.0.0/24
+
+     gcloud compute networks subnets create subnet2 \
+       --network=net2-ga110 --region=us-central1 --range=192.168.2.0/24
+
+4.4. Quitar la ruta por defecto a Internet de net2 (NOTA 6 del PDF: "Desactiva el resto
+     de rutas de la red net2-login para que las MVs servidor/cliente no tengan acceso por
+     defecto a Internet"). En GCP, una red custom no trae ruta default automática igual
+     que auto, pero se comprobó y se borró cualquier ruta 0.0.0.0/0 de net2-ga110:
+       gcloud compute routes list --filter="network=net2-ga110 AND destRange=0.0.0.0/0"
+       # (si hubiera) gcloud compute routes delete <ruta> --quiet
+     Resultado: net2-ga110 solo quedó con su ruta de subred local (192.168.2.0/24).
+     La salida a Internet se dará DESPUÉS mediante una ruta estática "usarouter-ga110"
+     que apunta a la instancia Mikrotik (apartado 5 de este documento / preparación del 6-7).
+
+4.5. Reglas de firewall (mínimas necesarias; principio de mínimo privilegio):
+
+     # net-ga110 (router)
+     gcloud compute firewall-rules create allow-ssh-mikrotik-ga110 \
+       --network=net-ga110 --direction=INGRESS --action=ALLOW \
+       --rules=tcp:22 --source-ranges=87.223.68.234/32 --target-tags=mikrotik
+       (SSH de administración al router solo desde mi IP pública)
+
+     gcloud compute firewall-rules create allow-web-router-ga110 \
+       --network=net-ga110 --direction=INGRESS --action=ALLOW \
+       --rules=tcp:80 --source-ranges=0.0.0.0/0 --target-tags=mikrotik
+       (WebFig/HTTP accesible desde fuera; el PDF lo pide para acceder por IP flotante.
+        En producción se restringiría por IP.)
+
+     gcloud compute firewall-rules create allow-icmp-ga110 \
+       --network=net-ga110 --direction=INGRESS --action=ALLOW \
+       --rules=icmp --source-ranges=0.0.0.0/0 --target-tags=mikrotik
+       (diagnóstico ping)
+
+     gcloud compute firewall-rules create allow-iap-ga110 \
+       --network=net-ga110 --direction=INGRESS --action=ALLOW \
+       --rules=tcp:22 --source-ranges=35.235.240.0/20 --target-tags=iap
+       (IAP para SSH de emergencia por túnel de Google)
+
+     # net2-ga110 (privada)
+     gcloud compute firewall-rules create allow-iap-net2-ga110 \
+       --network=net2-ga110 --direction=INGRESS --action=ALLOW \
+       --rules=tcp:22 --source-ranges=35.235.240.0/20 --target-tags=iap
+
+     gcloud compute firewall-rules create allow-mikrotik-from-net2-ga110 \
+       --network=net2-ga110 --direction=INGRESS --action=ALLOW \
+       --rules=all --source-ranges=192.168.2.0/24 --target-tags=mikrotik
+       (la red privada puede hablar con el router; necesario para gateway/NAT)
+
+     gcloud compute firewall-rules create allow-servidor-from-net2-ga110 \
+       --network=net2-ga110 --direction=INGRESS --action=ALLOW \
+       --rules=all --source-ranges=192.168.2.0/24 --target-tags=servidor
+       (tráfico interno de la red privada hacia el servidor)
+
+
+*********************************************************
+5. APARTADO 2 (PDF) — CREAR LA VM MIKROTIK (CHR)
+*********************************************************
+
+Se reutilizó la imagen ya importada (NO se volvió a subir el CHR ni se tocó el bucket):
+  imagen-mikrotik-ga110 (READY, 1 GB), origen chr-7.24.8.
+
+Comando de creación:
+  gcloud compute instances create mikrotik-ga110 \
+    --zone=us-central1-a \
+    --machine-type=e2-small \
+    --image=imagen-mikrotik-ga110 \
+    --can-ip-forward \
+    --no-service-account --no-scopes \
+    --tags=mikrotik \
+    --network-interface=network=net-ga110,subnet=subnet-a,private-network-ip=10.0.0.2 \
+    --network-interface=network=net2-ga110,subnet=subnet2,private-network-ip=192.168.2.2,no-address \
+    --metadata=serial-port-enable=TRUE
+
+Justificación de cada parámetro:
+  - e2-small: 2 vCPU, 2 GB. GCP exige >=2 NICs en tipos que lo soporten bien; e2-micro
+    solo permite 1 NIC. e2-small es el mínimo práctico para 2 interfaces.
+  - --image=imagen-mikrotik-ga110: CHR 7.24.8 ya importado (se conserva).
+  - --can-ip-forward: IMPORTANTE (apartado 6 del PDF: "Desactivar el Antispoofing...").
+    En GCP el equivalente a desactivar antispoofing es permitir IP forwarding para que
+    la VM pueda reenviar tráfico que no es suyo (el de net2 hacia Internet).
+  - --no-service-account --no-scopes: mínimo privilegio.
+  - 1ª NIC (net-ga110/subnet-a, 10.0.0.2): TIENE IP pública efímera (por defecto GCP).
+    Es la "WAN" del router.
+  - 2ª NIC (net2-ga110/subnet2, 192.168.2.2, no-address): SIN IP externa. Es la "LAN".
+  - serial-port-enable=TRUE: permite recuperar acceso por consola serie.
+
+Resultado real:
+  NAME            STATUS   CAN_IP_FORWARD  INTERNAL_IP              EXTERNAL_IP
+  mikrotik-ga110  RUNNING  True            10.0.0.2, 192.168.2.2    35.253.171.160, None
+
+IP pública obtenida (efímera): 35.253.171.160  -> URL WebFig: http://35.253.171.160/
+
+
+*********************************************************
+6. APARTADO 2/3 (PDF) — CONFIGURACIÓN DEL ROUTER (COMO SE HARÍA EN WebFig)
+*********************************************************
+
+A continuación se describe la configuración TAL COMO se realiza desde WebFig.
+(En la ejecución real se aplicó por consola serie/REST por automatización; el efecto
+es idéntico. Se indican también los comandos RouterOS equivalentes entre paréntesis.)
+
+6.1. Acceso inicial a WebFig
+     - Abrir navegador: http://35.253.171.160/
+     - Aparece el login de WebFig.
+     - Usuario: admin
+     - Contraseña inicial: (vacía en CHR recién importado).
+     - RouterOS muestra el aviso de licencia ("Do you want to see the software license?").
+       Se acepta/salta (N). Luego obliga a cambiar la contraseña:
+         "Change your password" / "new password" / "repeat new password".
+       Se establece: TravisMFScott21
+     - Tras esto, ya se entra a WebFig con admin / TravisMFScott21.
+
+     (Equivalente consola: /user set admin password=TravisMFScott21)
+
+6.2. Comprobar interfaces (menú Interfaces)
+     WebFig > Interfaces
+     Se ven ether1 y ether2 en estado R (running).
+       ether1  MAC 42:01:0A:00:00:02  (conectada a net-ga110 / 10.0.0.2)
+       ether2  MAC 42:01:C0:A8:02:02  (conectada a net2-ga110 / 192.168.2.2)
+     Esto confirma que GCP conectó las dos NICs en el orden esperado.
+
+6.3. Asignar direcciones IP (APARTADO 3 del PDF: "configurar la interfaz... IP Addresses")
+     WebFig > IP > Addresses > botón "+ Add New"
+
+     Entrada 1 (WAN, red del proyecto):
+       Address:   10.0.0.2/24
+       Interface: ether1
+       (Apply/OK)
+
+     Entrada 2 (LAN, red privada de usuario):
+       Address:   192.168.2.2/24
+       Interface: ether2
+       (Apply/OK)
+
+     (Equivalente RouterOS:
+        /ip address add address=10.0.0.2/24 interface=ether1
+        /ip address add address=192.168.2.2/24 interface=ether2 )
+
+     Verificación en WebFig: IP > Addresses muestra ambas con la red correcta
+     (10.0.0.0 y 192.168.2.0) y "invalid=false".
+
+     Nota: se eliminó cualquier cliente DHCP previo si lo hubiera:
+       /ip dhcp-client remove [find]
+
+6.4. Ruta por defecto (APARTADO 3: tabla de enrutamiento / gateway por defecto)
+     WebFig > IP > Routes > "+ Add New"
+       Dst. Address: 0.0.0.0/0
+       Gateway:      10.0.0.1        (gateway de la subred subnet-a en GCP, SIEMPRE .1)
+       (Apply/OK)
+
+     (Equivalente: /ip route add dst-address=0.0.0.0/0 gateway=10.0.0.1)
+
+     Verificación en WebFig: IP > Routes muestra:
+       AS  0.0.0.0/0     gateway 10.0.0.1 reachable ether1   (static, active)
+       DAC 10.0.0.0/24   ether1
+       DAC 192.168.2.0/24 ether2
+
+6.5. DNS
+     WebFig > IP > DNS
+       Servers: 8.8.8.8
+       (Apply)
+
+     (Equivalente: /ip dns set servers=8.8.8.8)
+
+6.6. MTU 1460 (NOTA 12 del PDF: "en GCP 1460 como MTU")
+     WebFig > Interfaces > ether1 > MTU: 1460 (Apply)
+     WebFig > Interfaces > ether2 > MTU: 1460 (Apply)
+
+     (Equivalente:
+        /interface ethernet set ether1 mtu=1460
+        /interface ethernet set ether2 mtu=1460 )
+
+     Justificación: GCP usa MTU 1460 en su red virtual; dejar 1500 puede causar
+     fragmentación/problemas de PMTU.
+
+6.7. Servicios (SSH y WebFig/www) — NOTA 10 del PDF
+     El PDF indica: "No se habilita la WebFig de Mikrotik hasta que no se le asigne una
+     contraseña al usuaro admin conectandose vía ssh...". La contraseña ya se asignó.
+
+     WebFig > IP > Services:
+       - ssh:  port 22, address 0.0.0.0/0, enabled (para poder administrar por SSH también)
+       - www:  port 80, address 0.0.0.0/0, enabled (WebFig HTTP)
+
+     (Equivalente:
+        /ip service set ssh port=22 address=0.0.0.0/0 disabled=no
+        /ip service set www port=80 address=0.0.0.0/0 disabled=no )
+
+     Verificación: desde mi equipo, http://35.253.171.160/ responde HTTP 200.
+
+6.8. NAT / MASCARADE (APARTADO 3 del PDF, punto clave)
+     PDF: "configurar en la sección IP Firewall del MV mikrotik-login, la regla
+     Masquerade para permitir el tráfico saliente en la interfaz conectada a la red
+     pública."
+
+     WebFig > IP > Firewall > pestaña NAT > "+ Add New"
+       General:
+         Chain:         srcnat
+         Out. Interface: ether1        (la interfaz de salida hacia Internet/red pública)
+       Action:
+         Action:        masquerade
+       Extra / Comment:
+         Comment:       salida net2
+       (Apply/OK)
+
+     (Equivalente:
+        /ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade \
+          comment="salida net2" )
+
+     Verificación en WebFig: IP > Firewall > NAT muestra la regla:
+       0  chain=srcnat action=masquerade out-interface=ether1 comment="salida net2"
+     En la ejecución real, tras las pruebas llegó a packets=4337 (confirmando que NAT
+     funciona).
+
+6.9. Comprobación global (en WebFig)
+     - IP > Addresses: 10.0.0.2/24 ether1, 192.168.2.2/24 ether2. OK.
+     - IP > Routes: default via 10.0.0.1 active. OK.
+     - IP > DNS: 8.8.8.8. OK.
+     - IP > Firewall > NAT: masquerade en ether1. OK.
+     - Interfaces: ether1/ether2 running, MTU 1460. OK.
+     - IP > Firewall > Filter: vacío (no bloquea). OK.
+
+
+*********************************************************
+7. RUTA GCP USAROUTER (para que net2 salga por la Mikrotik)
+*********************************************************
+
+GCP necesita una ruta en la VPC net2 que envíe 0.0.0.0/0 al router (next hop = instancia
+mikrotik). Sin esto, las VMs de net2 no tienen camino al router como salida a Internet.
+
+  gcloud compute routes create usarouter-ga110 \
+    --network=net2-ga110 \
+    --destination-range=0.0.0.0/0 \
+    --next-hop-instance=mikrotik-ga110 \
+    --next-hop-instance-zone=us-central1-a \
+    --priority=100 \
+    --tags=usarouter
+
+Notas:
+  - --tags=usarouter: la ruta solo aplica a instancias con esa tag (el servidor la lleva).
+  - priority 100. La ruta local de subred es prioridad 0 (más prioritaria) para 192.168.2.0/24,
+    así que el tráfico interno net2 sigue siendo local; solo el tráfico "a Internet" usa
+    esta ruta.
+  - Esto complementa al "Masquerade" del router: GCP encamina hacia el router; el router
+    NATea hacia Internet.
+
+
+*********************************************************
+8. APARTADO 4 (PDF) — CREAR LA VM SERVIDOR (Ubuntu, net2, sin IP externa)
+*********************************************************
+
+  gcloud compute instances create servidor-ga110 \
+    --zone=us-central1-a \
+    --machine-type=e2-small \
+    --image-family=ubuntu-2204-lts \
+    --image-project=ubuntu-os-cloud \
+    --network-interface=network=net2-ga110,subnet=subnet2,private-network-ip=192.168.2.10,no-address \
+    --tags=iap,servidor,usarouter \
+    --metadata="ssh-keys=ubuntu:$(cat ~/.ssh/google_compute_engine.pub)"
+
+Justificación:
+  - Ubuntu 22.04 LTS (imagen oficial), e2-small suficiente.
+  - NIC en net2-ga110, IP fija 192.168.2.10, SIN dirección externa (el PDF lo exige:
+    "la MV servidor-login no puede tener asignada ninguna IP exterior...").
+  - tags: iap (para entrar por IAP), servidor (firewall), usarouter (para que le aplique
+    la ruta usarouter-ga110).
+  - Sin IP externa => no se puede SSH directo desde fuera; se usa IAP:
+      gcloud compute ssh ubuntu@servidor-ga110 --zone=us-central1-a --tunnel-through-iap
+
+Resultado:
+  NAME            STATUS   INTERNAL_IP    EXTERNAL_IP
+  servidor-ga110  RUNNING  192.168.2.10   (ninguna)
+
+
+*********************************************************
+9. INCIDENCIA REAL ENCONTRADA (bloqueo) Y CÓMO SE RESOLVIÓ
+*********************************************************
+
+Síntoma:
+  - Desde servidor-ga110: ping a 192.168.2.2 (router) = 100% pérdida.
+  - ping a 8.8.8.8 = 100% pérdida. curl ifconfig.me = timeout.
+  - apt-get update fallaba (Network is unreachable / timeout).
+  - En el router: /ip arp print mostraba 192.168.2.10 como "incomplete".
+
+Diagnóstico (paso a paso):
+  1. Connectivity Test de GCP (servidor -> 192.168.2.2:80) = REACHABLE.
+     => GCP sí entregaba el paquete al router.
+  2. Contadores del router (WebFig > Interfaces, o /rest/interface): ether2.rx-packet
+     SUBÍA cuando el servidor hacía ping => los paquetes llegaban a ether2.
+  3. tcpdump en el servidor (sudo tcpdump -ni ens4 icmp): se veían los "ICMP echo
+     request" saliendo, pero NINGÚN "echo reply" volvía.
+  4. Sniffer del router (WebFig > Tools > Packet Sniffer / Quick, o REST
+     /tool/sniffer/quick, interface=ether2): se veían paquetes entrantes desde
+     192.168.2.10 con MAC origen 42:01:C0:A8:02:01 (gateway GCP de la subred).
+  5. Tabla ARP del router (WebFig > IP > ARP): entrada para 192.168.2.10 en estado
+     "incomplete" (no resolvía la MAC). Para 10.0.0.1 sí resolvía.
+
+Causa raíz:
+  En esta topología GCP + CHR, el ARP hacia la VM del mismo segmento no se resolvió
+  correctamente para la IP del servidor (la entrada quedó "incomplete"). El router
+  recibía tráfico (forward/NAT contaba paquetes) pero no podía ENVIAR respuestas al
+  servidor porque no conocía su MAC de capa 2. De ahí: "host unreachable"/timeout.
+
+Solución (ARP estático en el router) — CÓMO HACERLO EN WebFig:
+  WebFig > IP > ARP > "+ Add New"
+    Address:    192.168.2.10
+    MAC Address: 42:01:C0:A8:02:0A      (MAC real de la NIC del servidor en net2)
+    Interface:  ether2
+    (Apply/OK)
+
+  (Equivalente RouterOS: /ip arp add address=192.168.2.10 mac-address=42:01:C0:A8:02:0A interface=ether2)
+  (Equivalente REST: PUT /rest/ip/arp con el JSON correspondiente. OJO: POST daba
+   "no such command" en esta versión; PUT crea la entrada.)
+
+Cómo se obtuvo la MAC real del servidor:
+  gcloud compute ssh ubuntu@servidor-ga110 --zone=us-central1-a --tunnel-through-iap \
+    --command "cat /sys/class/net/ens4/address"
+  => 42:01:c0:a8:02:0a
+
+Resultado tras el ARP estático:
+  - WebFig > IP > ARP: 192.168.2.10  42:01:C0:A8:02:0A  permanent  (ya no "incomplete")
+  - Ping desde router a 192.168.2.10: 0% loss (avg ~0.7 ms).
+  - Desde el servidor: ping al router y a Internet funcionan (ver apartado 10).
+
+Nota: esto es un workaround propio del entorno GCP+CHR. Se deja documentado porque fue
+el bloqueo real de la práctica. Si se recrea la VM servidor y cambia su MAC, hay que
+actualizar esta entrada ARP.
+
+
+*********************************************************
+10. APARTADO 7 (PDF) — VERIFICACIÓN (LO QUE SE PIDIÓ)
+*********************************************************
+
+10.1. Instalar Apache en servidor-ga110 (desde el servidor, vía IAP porque no tiene IP pública):
+      gcloud compute ssh ubuntu@servidor-ga110 --zone=us-central1-a --tunnel-through-iap \
+        --command 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq apache2 && echo "<h1>servidor-ga110 OK</h1>" | sudo tee /var/www/html/index.html >/dev/null && sudo systemctl enable --now apache2'
+
+      (Se hizo en dos pasos porque apt dejó corriendo triggers de man-db; se esperó a que
+      terminara y se confirmó apache2 active.)
+
+10.2. Verificaciones pedidas (apartado 7 del PDF):
+
+  Comando (en servidor-ga110):            Resultado real
+  --------------------------------------  ------------------------------------------
+  ping -c 2 192.168.2.2                   2 received, 0% loss (router alcanzable)
+  ping -c 2 8.8.8.8                       2 received, 0% loss, ttl=114
+  ping -c 2 google.com                    2 received, 0% loss (DNS resuelve)
+  curl -4 -sS -m 15 ifconfig.me           35.253.171.160  <-- IP PÚBLICA DE LA MIKROTIK
+  curl -sS http://localhost/              <h1>servidor-ga110 OK</h1>
+
+  Interpretación (apartado 7): el servidor NO tiene IP pública propia; aun así sale a
+  Internet porque la ruta usarouter-ga110 lo manda al router y el router hace masquerade
+  por ether1. Por eso ifconfig.me devuelve 35.253.171.160, que es la IP pública de
+  mikrotik-ga110. Esto confirma el NAT/masquerade.
+
+10.3. Verificación extra (WebFig accesible desde exterior, útil para apartado 8):
+      curl -sS -o /dev/null -w "HTTP:%{http_code}" http://35.253.171.160/  => HTTP:200
+
+10.4. Estado de la regla NAT (WebFig > IP > Firewall > NAT / REST):
+      chain=srcnat action=masquerade out-interface=ether1 packets=4337 comment="salida net2"
+      (el contador de paquetes sube => la regla se está usando).
+
+
+*********************************************************
+11. A QUÉ APARTADO DEL PDF CORRESPONDE CADA COSA
+*********************************************************
+
+- Apartado 1: redes net-ga110/net2-ga110, subredes, firewall (adaptado a GCP).
+- Apartado 2: VM mikrotik-ga110 con 2 NICs, imagen CHR, acceso y password admin.
+- Apartado 3: IPs en ether1/ether2, ruta por defecto, DNS, MTU 1460, servicio www/ssh,
+              y REGLA MASQUERADE (IP Firewall > NAT, srcnat, out-interface=ether1).
+- Apartado 4: VM servidor-ga110 Ubuntu en net2 sin IP externa.
+- Apartado 5: (OpenStack; en GCP se accedió por IAP/serial y config se hizo en router).
+- Apartado 6: desactivar antispoofing = --can-ip-forward en GCP. HECHO.
+- Apartado 7: Apache + verificación ping 8.8.8.8 / ping google.com / salida por IP pública
+              del router. HECHO (este es el punto donde se paró).
+- Apartado 8: pregunta sobre ver la web desde exterior a la IP pública de la Mikrotik y
+              desde cliente a IP privada del servidor. NO HECHO (requiere cliente + dst-nat).
+- Apartado 9/10/11: RDP/dst-nat/persistencia. NO HECHO.
+
+Respuesta directa a la duda del alumno:
+  - El "masquerade" es del APARTADO 3.
+  - La verificación "ping 8.8.8.8 / ping google.com" desde el servidor es del APARTADO 7.
+  - La prueba "navegar desde el exterior a la IP pública de la MV mikrotik-login" se
+    pregunta en el APARTADO 8 (y para servir la web del servidor requiere dst-nat del 9/10).
+
+
+*********************************************************
+12. RESUMEN DE RECURSOS (estado final, coste)
+*********************************************************
+
+Conservados (no tocar): imagen-mikrotik-ga110, bucket gs://arso-lab-ga110-2-chr.
+Red default y reglas default-* intactas.
+
+Recursos activos de la práctica:
+  - VMs: mikrotik-ga110 (e2-small, RUNNING, 35.253.171.160), servidor-ga110 (e2-small, RUNNING, sin IP externa)
+  - Discos: mikrotik-ga110 1GB, servidor-ga110 10GB
+  - Redes: net-ga110 (subnet-a 10.0.0.0/24), net2-ga110 (subnet2 192.168.2.0/24)
+  - Ruta: usarouter-ga110 (net2 -> mikrotik-ga110, tag usarouter)
+  - Firewall: allow-iap-ga110, allow-icmp-ga110, allow-ssh-mikrotik-ga110, allow-web-router-ga110,
+              allow-iap-net2-ga110, allow-mikrotik-from-net2-ga110, allow-servidor-from-net2-ga110
+  - IP pública: efímera (35.253.171.160) sobre mikrotik-ga110. NO hay IP estática reservada.
+  - Sin snapshots, sin IPs estáticas reservadas, sin GKE/Cloud Run/Artifact Registry.
+
+Coste: las 2 VMs e2-small encendidas consumen crédito; apagarlas cuando no se usen.
+La IP efímera no factura aparte mientras la VM está encendida (pero cambia al reiniciar).
+No se reservaron IPs estáticas (esas sí facturan si quedan huérfanas).
+
+
+*********************************************************
+13. COMANDOS ÚTILES DE COMPROBACIÓN RÁPIDA
+*********************************************************
+
+# Ver IP pública actual de la Mikrotik (para entrar a WebFig)
+gcloud compute instances describe mikrotik-ga110 --zone=us-central1-a \
+  --format='value(networkInterfaces[0].accessConfigs[0].natIP)'
+
+# Entrar por consola serie a Mikrotik
+gcloud compute connect-to-serial-port mikrotik-ga110 --zone=us-central1-a --port=1
+
+# Entrar al servidor (sin IP pública) por IAP
+gcloud compute ssh ubuntu@servidor-ga110 --zone=us-central1-a --tunnel-through-iap
+
+# Verificar salida a Internet del servidor (lo del apartado 7)
+gcloud compute ssh ubuntu@servidor-ga110 --zone=us-central1-a --tunnel-through-iap \
+  --command 'ping -c 2 8.8.8.8; ping -c 2 google.com; curl -4 -sS ifconfig.me; echo'
+
+# Inventario de recursos/coste
+~/ARSO/Estudio/scripts/inventario.sh
+
+
+*********************************************************
+14. VERIFICACIÓN DEL DOCUMENTO Y AMPLIACIÓN (apdos 8-11)
+*********************************************************
+
+VEREDICTO DE LA REVISIÓN
+------------------------
+El documento anterior está BIEN ARGUMENTADO y los pasos están bien explicados para
+los apartados 1-7: redes, VM Mikrotik con 2 NICs, WebFig (IPs, ruta, DNS, MTU,
+servicios), masquerade, ruta GCP usarouter, VM servidor, el ARP estático que
+desbloqueó la conectividad y las verificaciones con ping/curl. Se conserva tal cual.
+
+Lo que FALTABA para cubrir el PDF completo:
+  - Apartado 8: VM cliente-ga110 + ruta hacia net2 + pruebas de acceso a la web.
+  - Apartado 9: pasar el WebFig del puerto 80 al 3389.
+  - Apartado 10: dst-nat 80 -> servidor-ga110:80 y pruebas desde cliente y exterior.
+  - Apartado 11: persistencia de toda la configuración tras reiniciar las MVs.
+  - Aviso de orden: WebFig escucha en el puerto 80, y el dst-nat también usa el 80.
+    Toda la configuración de WebFig DEBE hacerse ANTES de crear el dst-nat; desde
+    entonces http://IP_PUBLICA muestra el Apache del servidor, NO el WebFig.
+
+14.1 (APDO 8) CREAR EL CLIENTE Y AÑADIR LA RUTA A net2
+  Consola / gcloud (Ubuntu 22.04, e2-micro, IP efímera, en net-ga110/subnet-a):
+    gcloud compute instances create cliente-ga110 \
+      --zone=us-central1-a --machine-type=e2-micro \
+      --image-family=ubuntu-2204-lts --image-project=ubuntu-os-cloud \
+      --network-interface=network=net-ga110,subnet=subnet-a \
+      --tags=cliente --metadata="ssh-keys=ubuntu:$(cat ~/.ssh/google_compute_engine.pub)"
+  En cliente-ga110 añadir la ruta a la red privada por el router:
+    sudo ip route add 192.168.2.0/24 via 10.0.0.2 dev ens4
+  Comprobar:
+    ip route get 192.168.2.10      # debe salir por 10.0.0.2
+    ping -c 2 192.168.2.2          # router
+    curl -s http://192.168.2.10/   # web del servidor (Apache instalado en el apdo 7)
+  SIN esa ruta el cliente no sabe dónde está 192.168.2.0/24 y falla.
+
+14.2 (APDO 9) PASAR WEBFig AL PUERTO 3389
+  Antes de seguir, saca WebFig del 80 para liberarlo para el servidor web:
+  WebFig > IP > Services > www:
+    Port: 3389   (en vez de 80), Enabled: yes, Available From: 0.0.0.0/0
+  (Equivalente: /ip service set www port=3389 disabled=no)
+  Abrir el puerto en GCP (regla nueva, NO quitar la de ssh):
+    gcloud compute firewall-rules create allow-webfig-ga110 \
+      --network=net-ga110 --direction=INGRESS --action=ALLOW \
+      --rules=tcp:3389 --source-ranges=TU_IP/32 --target-tags=mikrotik
+  A partir de ahora WebFig está en http://IP_PUBLICA_DEL_ROUTER:3389/.
+  Es "el puerto RDP (3389) en lugar del 80" que pide el enunciado, aplicado al
+  servicio HTTP del router (RouterOS no tiene RDP; lo que se cambia es el puerto).
+
+14.3 (APDO 10) dst-nat DEL PUERTO 80 AL SERVIDOR
+  WebFig > IP > Firewall > NAT > "+ Add New"  (crear SIEMPRE al final):
+    General:  Chain: dstnat
+              Dst. Address: <IP_PUBLICA_DEL_ROUTER>   (o dejar vacío = cualquier destino)
+              Protocol: 6 (tcp), Dst. Port: 80
+              In. Interface: ether1
+    Action:   Action: dst-nat
+              To Addresses: 192.168.2.10
+              To Ports: 80
+    Comment:  web servidor
+  (Equivalente:
+     /ip firewall nat add chain=dstnat in-interface=ether1 protocol=tcp dst-port=80 \
+       action=dst-nat to-addresses=192.168.2.10 to-ports=80 comment="web servidor" )
+  IMPORTANTE: esta regla va ANTES que cualquier "drop" general en Filter, o no se aplica.
+  Comprobar en WebFig > IP > Firewall > NAT que los contadores de la regla suben.
+
+  Pruebas (y respuestas a las preguntas del PDF):
+  1) Desde cliente-ga110:
+       curl -s http://192.168.2.10/          -> web del servidor (funciona, ruta del apdo 8)
+       curl -s http://10.0.0.2/              -> tambien funciona: el dst-nat del router
+         redirige el 80 recibido en su IP privada hacia 192.168.2.10.
+  2) Desde el exterior (tu navegador):
+       http://35.253.171.160/                -> web del servidor (NAT de destino).
+       Antes del dst-nat ahí salía WebFig; ahora sale el Apache. Por eso se movió
+       WebFig al 3389 en el apartado 9.
+
+14.4 (APDO 11) PERSISTENCIA TRAS REINICIAR
+  - router Mikrotik: RouterOS guarda la configuración en flash por sí solo. Comprobar
+    con "/export" que siguen las IPs, rutas, DNS, NAT (masquerade y dst-nat) y el
+    servicio www en 3389. Tras reiniciar la VM, WebFig sigue en :3389.
+  - GCP: la ruta usarouter-ga110 y las reglas de firewall son recursos persistentes;
+    no hay que recrearlas. Ojo: la IP pública del router es EFÍMERA, cambia al
+    reiniciar -> hay que consultarla de nuevo para probar desde el exterior:
+      gcloud compute instances describe mikrotik-ga110 --zone=us-central1-a \
+        --format='value(networkInterfaces[0].accessConfigs[0].natIP)'
+  - cliente-ga110: "ip route add" es VOLÁTIL. Para que sobreviva al reinicio, meterla
+    en /etc/netplan (o en /etc/network/interfaces) de forma estática. Forma simple
+    en Ubuntu 22.04 con netplan:
+      sudo nano /etc/netplan/50-cloud-init.yaml
+      # dentro de la interfaz ens4, añadir:
+      #     routes:
+      #       - to: 192.168.2.0/24
+      #         via: 10.0.0.2
+      sudo netplan apply
+    Repetir: ip route get 192.168.2.10 y curl -s http://192.168.2.10/.
+  - servidor-ga110: Apache ya está en systemctl enable; el ARP estático del router
+    sigue en la configuración de RouterOS. Si se recrea la MV cambia su MAC:
+    actualizar WebFig > IP > ARP con la nueva MAC.
+
+14.5 COMPROBACIÓN FINAL (checklist para el vídeo)
+  [ ] WebFig abre en :3389 desde fuera (puerto 80 ya libre).
+  [ ] En cliente: ip route tiene 192.168.2.0/24 via 10.0.0.2 y curl a 192.168.2.10 OK.
+  [ ] Desde exterior: http://IP_PUBLICA_ROUTER/ muestra la web del servidor.
+  [ ] En RouterOS: masquerade (srcnat, ether1) y dst-nat (tcp 80 -> 192.168.2.10) activos.
+  [ ] Tras reiniciar cliente y servidor, todo vuelve a funcionar sin rehacer nada.

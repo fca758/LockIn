@@ -1,0 +1,19 @@
+# Copia este fichero a terraform.tfvars y ajusta lo que necesites.
+#   cp terraform.tfvars.example terraform.tfvars
+
+# Proyecto REAL con facturación. El de la guía original (stunning-hull-435611-a1)
+# no tiene billing y GCP responde 403 "requires billing to be enabled".
+project_id = "arso-lab-ga110-2"
+
+region = "us-central1"
+zone   = "us-central1-a"
+
+# 4 = nodo1 (manager) + nodo2, nodo3, nodo4 (3 workers)
+# Si la cuota de CPU no te deja, pon 3 y justifícalo en el vídeo.
+node_count = 4
+
+machine_type = "e2-micro"
+disk_size_gb = 10
+
+ssh_user            = "ubuntu"
+ssh_public_key_path = "~/.ssh/usuario-ubuntu-ga110.pem.pub"
