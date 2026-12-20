@@ -5,19 +5,16 @@ set -euo pipefail
 VERSION="1.19.6"
 INSTALL_DIR="${HOME}/.opencode/bin"
 NPM_REGISTRY="https://registry.npmjs.org"
-ADD_PATH=false
 
 usage() {
   cat <<'EOF'
-Uso: install-opencode-1.19.6.sh [--add-path] [-h|--help]
-  --add-path   Añade ~/.opencode/bin al PATH en tu rc (idempotente, marcado # opencode)
-  -h, --help   Muestra esta ayuda
+Uso: install-opencode-1.19.6.sh [-h|--help]
+  Instala opencode 1.19.6 y añade ~/.opencode/bin al PATH (idempotente).
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --add-path) ADD_PATH=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Opción desconocida: $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -103,49 +100,48 @@ fi
 add_to_path() {
   local config_file="$1"
   local command="$2"
-  [ -f "$config_file" ] || return 0
-  [ -w "$config_file" ] || return 0
+  mkdir -p "$(dirname "$config_file")"
+  touch "$config_file"
   if grep -Fqx "# opencode" "$config_file"; then
+    echo "PATH ya configurado en $config_file"
     return 0
   fi
   printf '\n# opencode\n%s\n' "$command" >> "$config_file"
   echo "PATH añadido en $config_file"
 }
 
-if [ "$ADD_PATH" = "true" ]; then
-  current_shell=$(basename "${SHELL:-bash}")
-  case "$current_shell" in
-    zsh)
-      config_files="${ZDOTDIR:-$HOME}/.zshrc ${ZDOTDIR:-$HOME}/.zshenv $HOME/.zshrc"
-      cmd='export PATH="$HOME/.opencode/bin:$PATH"'
-      ;;
-    fish)
-      config_files="$HOME/.config/fish/config.fish"
-      cmd='fish_add_path $HOME/.opencode/bin'
-      ;;
-    *)
-      config_files="$HOME/.bashrc $HOME/.bash_profile $HOME/.profile"
-      cmd='export PATH="$HOME/.opencode/bin:$PATH"'
-      ;;
-  esac
-  added=false
-  for f in $config_files; do
-    if [ -f "$f" ]; then
-      add_to_path "$f" "$cmd"
-      added=true
-      break
-    fi
-  done
-  if [ "$added" = "false" ]; then
-    target_rc="$HOME/.profile"
-    printf '\n# opencode\n%s\n' "$cmd" >> "$target_rc"
-    echo "PATH añadido en $target_rc"
+current_shell=$(basename "${SHELL:-bash}")
+case "$current_shell" in
+  zsh)
+    config_files="${ZDOTDIR:-$HOME}/.zshrc"
+    cmd='export PATH="$HOME/.opencode/bin:$PATH"'
+    ;;
+  fish)
+    config_files="$HOME/.config/fish/config.fish"
+    cmd='fish_add_path $HOME/.opencode/bin'
+    ;;
+  *)
+    config_files="$HOME/.bashrc $HOME/.profile"
+    cmd='export PATH="$HOME/.opencode/bin:$PATH"'
+    ;;
+esac
+
+path_added_to=""
+for f in $config_files; do
+  if [ -f "$f" ]; then
+    add_to_path "$f" "$cmd"
+    path_added_to="$f"
+    break
   fi
-else
-  case ":${PATH}:" in
-    *":$INSTALL_DIR:"*) ;;
-    *) echo "Añade al PATH (opcional): export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
-  esac
+done
+if [ -z "$path_added_to" ]; then
+  target_rc="$HOME/.profile"
+  add_to_path "$target_rc" "$cmd"
+  path_added_to="$target_rc"
 fi
 
+# Disponible en la sesión actual del script y aviso para la shell del usuario.
+export PATH="$INSTALL_DIR:$PATH"
+
 echo "OK: opencode $("$INSTALL_DIR/opencode" --version) instalado en $INSTALL_DIR/opencode"
+echo "Abre una nueva terminal o ejecuta: source $path_added_to"
