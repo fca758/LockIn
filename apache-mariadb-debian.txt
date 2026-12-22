@@ -1,0 +1,36 @@
+# Apache + MariaDB en la misma VM Debian (práctica ARSO)
+
+## 1) Apache
+sudo apt update
+sudo apt install apache2
+sudo systemctl enable --now apache2
+# Comprobar: http://IP_DE_LA_VM
+
+## 2) MariaDB
+sudo apt install mariadb-server
+sudo systemctl enable --now mariadb
+sudo mysql_secure_installation
+
+## 3) BD y usuario (no usar root desde la web)
+sudo mariadb
+# Dentro de MariaDB:
+CREATE DATABASE miweb;
+CREATE USER 'webuser'@'localhost' IDENTIFIED BY 'una_clave';
+GRANT ALL PRIVILEGES ON miweb.* TO 'webuser'@'localhost';
+FLUSH PRIVILEGES;
+EXIT;
+
+## 4) Conectar Apache con MariaDB (PHP)
+sudo apt install php libapache2-mod-php php-mysql
+sudo systemctl restart apache2
+
+# Prueba: /var/www/html/testdb.php
+<?php
+$db = new mysqli('localhost','webuser','una_clave','miweb');
+echo $db->connect_error ? 'ERROR: '.$db->connect_error : 'OK conectado';
+# Abrir en navegador y luego borrar: sudo rm /var/www/html/testdb.php
+
+# Notas:
+# - Misma VM: usar 'localhost' (bind-address por defecto). No hace falta abrir MariaDB a red.
+# - Si BD estuviera en otra máquina: usar su IP, cambiar bind-address en
+#   /etc/mysql/mariadb.conf.d/50-server.cnf y crear usuario 'webuser'@'IP_APACHE' (o '%').
